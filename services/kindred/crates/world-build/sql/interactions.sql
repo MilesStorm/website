@@ -5,6 +5,8 @@
 
 -- Goodreads user ids are 32 hex characters; a dense number each, in id order.
 -- Dates look like "Fri Sep 08 10:44:24 -0700 2017"; date_updated when date_added is unreadable.
+-- read_at and started_at (empty when the reader gave none) order a reader's history by when they
+-- read, not when they shelved (07-engine-v2.md Revision 1 §2).
 -- The offset is dropped (a TIMESTAMP, local time): hours do not matter for ordering a reader's
 -- books, and time zones need DuckDB's ICU extension, which the build does not load.
 CREATE OR REPLACE MACRO gr_date(d) AS
@@ -12,10 +14,12 @@ CREATE OR REPLACE MACRO gr_date(d) AS
 
 CREATE OR REPLACE TABLE gr_rated AS
 SELECT user_id, TRY_CAST(book_id AS BIGINT) AS book_id, rating,
-       coalesce(gr_date(date_added), gr_date(date_updated)) AS added
+       coalesce(gr_date(date_added), gr_date(date_updated)) AS added,
+       gr_date(nullif(read_at, '')) AS read_at, gr_date(nullif(started_at, '')) AS started_at
 FROM read_json(getvariable('gr_interactions'), format = 'newline_delimited', compression = 'gzip',
                columns = {'user_id': 'VARCHAR', 'book_id': 'VARCHAR', 'rating': 'INTEGER',
-                          'date_added': 'VARCHAR', 'date_updated': 'VARCHAR'})
+                          'date_added': 'VARCHAR', 'date_updated': 'VARCHAR',
+                          'read_at': 'VARCHAR', 'started_at': 'VARCHAR'})
 WHERE rating BETWEEN 1 AND 5;
 
 CREATE OR REPLACE TABLE gr_users AS
@@ -25,7 +29,8 @@ FROM (SELECT DISTINCT user_id FROM gr_rated);
 -- One row per (user, Open Library work): the highest rating and the earliest date. Every row
 -- names its source, so a second reading-data source adds rows here (02-world-data.md §8).
 CREATE OR REPLACE TABLE ratings AS
-SELECT 'goodreads' AS source, u.user, m.ol_work AS work, max(r.rating)::TINYINT AS rating, min(r.added) AS added
+SELECT 'goodreads' AS source, u.user, m.ol_work AS work, max(r.rating)::TINYINT AS rating, min(r.added) AS added,
+       min(r.read_at) AS read_at, min(r.started_at) AS started_at
 FROM gr_rated r
 JOIN gr_users u ON u.user_id = r.user_id
 JOIN gr_books b ON b.book_id = r.book_id

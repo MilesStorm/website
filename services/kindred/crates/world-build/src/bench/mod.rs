@@ -16,6 +16,7 @@ pub mod data;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod methods;
+pub mod v2;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

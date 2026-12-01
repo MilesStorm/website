@@ -1,0 +1,203 @@
+# Kindred's curated suite (07-engine-v2.md §5): hand-checked "loved these → should find that"
+# cases across many kinds of reading. `kindred-world bench-v2 --curated curated.toml` reports, per
+# method, where each expected book ranks for a reader who loved only the anchors, and the co-love
+# lift that backs the case (readers outside the benchmark who loved the first anchor vs readers at
+# large). A case enters only with lift >= 3 and 100+ readers who loved both in the Goodreads data
+# (checked 2026-12-01 on world 20261127-479deaf). No case may rest on one author: anchors and
+# expected books are by different authors.
+#
+# Pending until reading data backs them (Goodreads 2017 has neither book): Mother of Learning →
+# Cradle, Mark of the Fool (07-engine-v2.md, Miles's example); Amazon 2023 co-love can back it once
+# both are admitted to the catalogue.
+
+[[case]]
+id = "fantasy-heavy-stormlight"
+kind = "fantasy"
+loved = ["OL8479867W", "OL8369445W", "OL2707183W"] # The Name of the Wind, The Lies of Locke Lamora, Assassin's Apprentice
+expect = ["OL15358691W"] # The Way of Kings
+top = 100
+why = "A heavy epic-fantasy reader: long arcs, deep worldbuilding, competent leads."
+
+[[case]]
+id = "heist-fantasy-grimdark"
+kind = "fantasy"
+loved = ["OL8369445W"] # The Lies of Locke Lamora
+expect = ["OL8400950W"] # The Blade Itself
+top = 100
+why = "Clever, morally grey leads, sharp dialogue, dark humour."
+
+[[case]]
+id = "mastery-cross-form"
+kind = "science fiction → non-fiction"
+loved = ["OL17091839W"] # The Martian
+expect = ["OL874159W", "OL1974548W"] # Endurance, Into Thin Air
+top = 100
+why = "Competent problem-solving under survival pressure, in fiction and in fact."
+
+[[case]]
+id = "sf-epic-ideas"
+kind = "science fiction"
+loved = ["OL893414W"] # Dune
+expect = ["OL1963268W"] # Hyperion
+top = 100
+why = "Big ideas, vast worldbuilding, layered politics."
+
+[[case]]
+id = "space-opera"
+kind = "science fiction"
+loved = ["OL16114008W"] # Leviathan Wakes
+expect = ["OL17076473W", "OL474061W"] # Red Rising, Pandora's Star
+top = 100
+why = "Momentum, solar-system politics, ensemble casts."
+
+[[case]]
+id = "geek-adventure"
+kind = "science fiction"
+loved = ["OL15936512W"] # Ready Player One
+expect = ["OL17091839W"] # The Martian
+top = 100
+why = "Light, fast, nerdy problem-solving with humour."
+
+[[case]]
+id = "domestic-thriller"
+kind = "mystery/thriller"
+loved = ["OL16239762W"] # Gone Girl
+expect = ["OL17112428W", "OL17116911W"] # The Girl on the Train, Big Little Lies
+top = 100
+why = "Unreliable narrators, marriages with secrets, twists."
+
+[[case]]
+id = "literary-mystery"
+kind = "mystery/thriller → literary"
+loved = ["OL7989979W"] # In the Woods
+expect = ["OL4321141W"] # The Secret History
+top = 100
+why = "Atmospheric, psychological, a crime seen from the inside of a closed group."
+
+[[case]]
+id = "new-adult-romance"
+kind = "romance"
+loved = ["OL16726733W"] # Beautiful Disaster
+expect = ["OL20577143W", "OL20370236W"] # Ugly Love, Easy
+top = 100
+why = "Angsty college-age romance, intense leads."
+
+[[case]]
+id = "historical-romance-fantasy"
+kind = "romance/historical"
+loved = ["OL3261155W"] # Outlander
+expect = ["OL15456729W"] # A Discovery of Witches
+top = 100
+why = "Slow-burn romance with history and a supernatural turn."
+
+[[case]]
+id = "classic-haunting"
+kind = "horror"
+loved = ["OL81633W"] # The Shining
+expect = ["OL3171069W"] # The Haunting of Hill House
+top = 100
+why = "A house that turns on its people; dread over gore."
+
+[[case]]
+id = "modern-dread"
+kind = "horror"
+loved = ["OL19976661W"] # Bird Box
+expect = ["OL18820928W", "OL17268007W"] # A Head Full of Ghosts, Annihilation
+top = 100
+why = "Unseen threats, ambiguity, sustained dread."
+
+[[case]]
+id = "ww2-historical"
+kind = "historical"
+loved = ["OL17116910W"] # The Nightingale
+expect = ["OL16821606W"] # All the Light We Cannot See
+top = 100
+why = "Occupied France, ordinary people under war, emotional catharsis."
+
+[[case]]
+id = "literary-historical"
+kind = "historical/literary"
+loved = ["OL464512W"] # Wolf Hall
+expect = ["OL16810448W"] # Life After Life
+top = 100
+why = "Inventive literary historical fiction, interiority."
+
+[[case]]
+id = "ya-ensemble-fantasy"
+kind = "young adult"
+loved = ["OL17332479W"] # Six of Crows
+expect = ["OL17557879W"] # The Raven Boys
+top = 100
+why = "Found family, banter, ensemble cast with a quest."
+
+[[case]]
+id = "ya-contemporary"
+kind = "young adult"
+loved = ["OL16444438W"] # The Fault in Our Stars
+expect = ["OL16803752W"] # Eleanor & Park
+top = 100
+why = "First love between outsiders, bittersweet."
+
+[[case]]
+id = "dark-academia"
+kind = "literary"
+loved = ["OL4321141W"] # The Secret History
+expect = ["OL17370186W"] # A Little Life
+top = 100
+why = "Long, intense, character-driven friendships with dark secrets."
+
+[[case]]
+id = "literary-speculative"
+kind = "literary/science fiction"
+loved = ["OL59038W"] # Never Let Me Go
+expect = ["OL17202418W", "OL482454W"] # Station Eleven, Cloud Atlas
+top = 100
+why = "Literary prose with a speculative premise; quiet melancholy."
+
+[[case]]
+id = "big-history"
+kind = "non-fiction/history"
+loved = ["OL17075811W"] # Sapiens
+expect = ["OL276558W", "OL74128W"] # Guns, Germs, and Steel; A Short History of Nearly Everything
+top = 100
+why = "Sweeping explanations of how the world came to be."
+
+[[case]]
+id = "narrative-science"
+kind = "non-fiction/science"
+loved = ["OL13850788W"] # The Immortal Life of Henrietta Lacks
+expect = ["OL15540668W"] # The Emperor of All Maladies
+top = 100
+why = "Medicine told through people's stories."
+
+[[case]]
+id = "funny-memoir"
+kind = "non-fiction/memoir"
+loved = ["OL17824318W"] # Born a Crime
+expect = ["OL17358374W"] # Yes Please
+top = 100
+why = "Comedians' memoirs: humour with something underneath."
+
+[[case]]
+id = "ideas-behaviour"
+kind = "non-fiction/ideas"
+loved = ["OL15992072W"] # Thinking, Fast and Slow
+expect = ["OL278022W", "OL3295030W"] # Freakonomics, The Black Swan
+top = 100
+why = "Counter-intuitive ideas about how people decide."
+
+[[case]]
+id = "survival-true-story"
+kind = "non-fiction/adventure"
+loved = ["OL1974548W"] # Into Thin Air
+expect = ["OL874159W", "OL15455841W"] # Endurance, Unbroken
+top = 100
+why = "True survival against nature, endurance and judgement."
+
+[[case]]
+id = "habits-psychology"
+kind = "non-fiction/self-help"
+loved = ["OL16015154W"] # The Power of Habit
+expect = ["OL16484595W"] # Quiet
+top = 100
+why = "Accessible psychology with practical takeaways."

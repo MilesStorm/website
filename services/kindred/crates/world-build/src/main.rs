@@ -86,6 +86,27 @@ enum Command {
         #[arg(long, value_enum, default_value_t = bench::Compute::Cpu)]
         device: bench::Compute,
     },
+    /// Bench v2 (07-engine-v2.md §5) on the scratch volume of a finished build: MP-AUC,
+    /// discovery, recency, T(n), coverage and the curated suite (printed as Markdown; aggregates
+    /// only). Tuning readers only.
+    BenchV2 {
+        #[arg(long, default_value = "/scratch")]
+        scratch: PathBuf,
+        #[arg(long, value_enum, default_value_t = Users::Tuning)]
+        users: Users,
+        /// Measure at most this many readers.
+        #[arg(long)]
+        readers: Option<usize>,
+        /// Readers given a full ranking (the reported-only rows).
+        #[arg(long, default_value_t = 1000)]
+        rank_readers: usize,
+        /// An extra content embedding, `name=path` to a model matrix (repeatable).
+        #[arg(long = "content", value_name = "NAME=PATH")]
+        content: Vec<String>,
+        /// The curated suite.
+        #[arg(long)]
+        curated: Option<PathBuf>,
+    },
     /// Check the text embedding against the reference embeddings (the image runs this when it
     /// is built).
     EmbedCheck,
@@ -204,6 +225,44 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             })
             .await?;
             // The report is aggregates only (PLAN.md rule 13); it goes to the terminal.
+            println!("{report}");
+            Ok(())
+        }
+        Command::BenchV2 {
+            scratch,
+            users,
+            readers,
+            rank_readers,
+            content,
+            curated,
+        } => {
+            let content = content
+                .iter()
+                .map(|c| {
+                    c.split_once('=')
+                        .map(|(n, p)| (n.to_owned(), PathBuf::from(p)))
+                        .ok_or_else(|| anyhow::anyhow!("--content {c}: expected name=path"))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let options = bench::v2::Options {
+                users,
+                readers,
+                rank_readers,
+                content,
+                curated,
+            };
+            let paths = build::Paths::new(&scratch);
+            let report = world_build::trace::spawn_blocking("world.bench_v2", move || {
+                let duck = world_build::trace::Duck::open(
+                    &paths.database,
+                    &config.duckdb.memory_limit,
+                    config.duckdb.threads,
+                    &paths.duckdb_temp,
+                )?;
+                bench::v2::run(&duck, &config, aspects.aspect.len(), &paths.model, &options)
+            })
+            .await?;
+            // Aggregates only (PLAN.md rule 13).
             println!("{report}");
             Ok(())
         }
