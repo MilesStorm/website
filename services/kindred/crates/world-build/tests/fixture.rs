@@ -236,7 +236,7 @@ async fn a_failed_acceptance_case_stops_the_build() {
     let (config, overrides, _) = configs();
     let impossible: Acceptance = config::parse(
         "acceptance",
-        "[[case]]\nquery = \"dune\"\ntitle = \"No Such Book\"\n",
+        "[[case]]\nquery = \"dune\"\nwork = \"OL20893680W\" # Piranesi: never the first hit for dune\n",
     )
     .unwrap();
     let tmp = tempfile::tempdir().unwrap();
@@ -398,7 +398,7 @@ async fn gates_stop_a_world_and_nothing_is_published_after_a_failed_verify() {
     assert_eq!(before.version, first);
     let impossible: Acceptance = config::parse(
         "acceptance",
-        "[[case]]\nquery = \"dune\"\ntitle = \"No Such Book\"\n",
+        "[[case]]\nquery = \"dune\"\nwork = \"OL20893680W\" # Piranesi: never the first hit for dune\n",
     )
     .unwrap();
     assert!(
