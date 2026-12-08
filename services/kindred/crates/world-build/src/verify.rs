@@ -123,9 +123,7 @@ pub fn verify(
 }
 
 pub fn matches(case: &AcceptanceCase, hit: &world::Hit) -> bool {
-    case.title
-        .as_ref()
-        .is_none_or(|t| fold(&hit.title) == fold(t))
+    case.work.is_none_or(|work| hit.key == work)
         && case
             .author
             .as_ref()

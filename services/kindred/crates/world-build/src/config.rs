@@ -283,9 +283,11 @@ pub struct AcceptanceCase {
     /// The hit must be within the first `top` results (1: the first).
     #[serde(default = "first")]
     pub top: usize,
-    /// What the hit must have; every one given must hold. Compared case- and
-    /// accent-insensitively; `title` exactly, the others as "contains".
-    pub title: Option<String>,
+    /// What the hit must have; every one given must hold. `work` is the expected work's
+    /// Open Library key: its title is community-edited and changes between dumps (Orwell's
+    /// novel went from "Nineteen Eighty-Four" to "1984"). `author` and `series` are compared
+    /// case- and accent-insensitively, as "contains".
+    pub work: Option<world::WorkKey>,
     pub author: Option<String>,
     pub series: Option<String>,
 }
@@ -331,7 +333,7 @@ mod tests {
         assert!(aspects.aspect.len() >= 50);
         for case in &acceptance.case {
             assert!(
-                case.title.is_some() || case.author.is_some() || case.series.is_some(),
+                case.work.is_some() || case.author.is_some() || case.series.is_some(),
                 "{} expects nothing",
                 case.query
             );

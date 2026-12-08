@@ -6,15 +6,15 @@
 
 [[case]]
 query = "proj hail"
-title = "Project Hail Mary"
+work = "OL21745884W" # Project Hail Mary
 
 [[case]]
 query = "project hail marry"
-title = "Project Hail Mary"
+work = "OL21745884W" # Project Hail Mary
 
 [[case]]
 query = "name of the wind"
-title = "The Name of the Wind"
+work = "OL8479867W" # The Name of the Wind
 
 [[case]]
 query = "rothfuss"
@@ -23,42 +23,40 @@ top = 3
 
 [[case]]
 query = "way of kings sanderson"
-title = "The Way of Kings"
+work = "OL15358691W" # The Way of Kings
 
 [[case]]
 query = "dune"
-title = "Dune"
-author = "Frank Herbert"
+work = "OL893414W" # Dune by Frank Herbert
 
 [[case]]
 query = "1984"
-title = "Nineteen Eighty-Four"
-author = "George Orwell"
+work = "OL1168083W" # Nineteen Eighty-Four, titled "1984" since 2026-12
 top = 3
 
 [[case]]
 query = "hobbit"
-title = "The Hobbit"
+work = "OL27482W" # The Hobbit
 
 [[case]]
 query = "pride and prej"
-title = "Pride and Prejudice"
+work = "OL66554W" # Pride and Prejudice
 
 [[case]]
 query = "piranesi"
-title = "Piranesi"
+work = "OL20893680W" # Piranesi
 
 [[case]]
 query = "el nombre del viento"
-title = "The Name of the Wind"
+work = "OL8479867W" # The Name of the Wind
 
 [[case]]
 query = "hitchhikers guide"
-title = "The Hitchhiker's Guide to the Galaxy"
+work = "OL2163649W" # The Hitchhiker's Guide to the Galaxy
 
 [[case]]
 query = "iron flame"
-title = "Iron Flame"
+work = "OL34028551W" # Iron Flame
 
 [[case]]
 query = "stormlight"
