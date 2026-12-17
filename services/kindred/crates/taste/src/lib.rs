@@ -20,6 +20,7 @@ mod choose;
 mod fit;
 mod observe;
 mod pickup;
+pub mod population;
 
 pub use agree::Agreement;
 pub use choose::{

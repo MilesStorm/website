@@ -1,0 +1,16 @@
+# Kindred engine v2: the population scorer's trainer (07-engine-v2.md §4). Runs on lambda's GPU
+# against a world build's scratch volume; writes params.json for crates/taste/src/population.rs.
+#   uv venv --python 3.12 ~/kindred-dev/train/.venv && uv pip install --python ~/kindred-dev/train/.venv/bin/python -r pyproject.toml
+#   python prep.py --scratch ~/kindred-dev/scratch --out RUN [--dev] [--before T0]
+#   python train.py --run RUN --out OUT
+#   python parity.py --params OUT/params.json --out ../fixtures/population-parity.json
+[project]
+name = "kindred-train"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "torch==2.15.0",
+    "numpy==2.5.5",
+    # Reads the build's world.duckdb (older Python duckdb cannot open its storage version).
+    "duckdb==2.0.1",
+]

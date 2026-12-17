@@ -16,7 +16,10 @@
 //! - **Discovery**: MP-AUC on far loves (no revealed author, no revealed series).
 //! - **Recency**: MP-AUC on the next three loves; recency-weighted anchors against uniform ones,
 //!   paired per reader.
-//! - **T(n)**: bits per future rating of M2 over CROWD (reader level + craft), each through its
+//! - **V2**: the population scorer (07-engine-v2.md §2, `taste::population`) with the weights
+//!   the trainer fitted on the training readers (services/kindred/train), over per-work inputs
+//!   t, e, craft given as matrix files.
+//! - **T(n)**: bits per future rating of M2 and V2 over CROWD (reader level + craft), each through its
 //!   own ordinal calibration, cross-fitted over two halves of the readers ([`ordinal`]).
 //! - **Coverage**: share of catalogue works each method can score (all, 2018+, 2024+).
 //! - Reported, never optimised: NDCG@10 and recall@50 over a full ranking, the top 10's
@@ -69,12 +72,27 @@ const STRETCH_WINDOW: usize = 400;
 /// The benchmark readers, each history in reading order (Revision 1 §2): read date, else start
 /// date, else the shelving date; ratings with neither read nor start date on a day with
 /// [`BULK_ADDS`] or more such ratings are dropped.
-fn readers(duck: &Duck, which: Users, seed: u64) -> anyhow::Result<Vec<User>> {
-    let filter = match which {
+fn readers(
+    duck: &Duck,
+    which: Users,
+    seed: u64,
+    source: Option<&str>,
+) -> anyhow::Result<Vec<User>> {
+    let mut filter = match which {
         Users::Test => "b.role = 'test'",
         Users::Tuning => "b.role = 'tuning'",
         Users::Gate => "b.role = 'test' AND b.gate",
-    };
+    }
+    .to_owned();
+    if let Some(source) = source {
+        anyhow::ensure!(
+            source
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_'),
+            "source {source}: letters, digits and _ only"
+        );
+        filter += &format!(" AND r.source = '{source}'");
+    }
     let mut statement = duck.conn().prepare(&format!(
         "WITH r AS (
              SELECT b.user, b.role = 'tuning' AS tuning, b.gate, r.work, r.rating, r.added,
@@ -134,6 +152,113 @@ pub struct Options {
     /// Extra content embeddings, `name=path` to a model matrix (e.g. the v2 embedding).
     pub content: Vec<(String, PathBuf)>,
     pub curated: Option<PathBuf>,
+    /// The population scorer: its `params.json` and the directory of its per-work inputs
+    /// (`t.bin`, `e.bin`, `craft.bin`).
+    pub v2: Option<(PathBuf, PathBuf)>,
+    pub time_cut: Option<TimeCut>,
+}
+
+/// The time-cut evaluation (07-engine-v2.md §5): each reader's last n reads before T0 are
+/// revealed, everything from T0 on is the future, and MP-AUC is reported separately for loves of
+/// works first published from T0's year (the stand-in for new books) and before it.
+#[derive(Clone, Debug)]
+pub struct TimeCut {
+    /// T0 in days since 1970-01-01.
+    pub day: f64,
+    pub year: i32,
+    /// Only ratings from this source (e.g. `amazon`).
+    pub source: Option<String>,
+}
+
+/// The population scorer over the universe: each work's z and craft.
+struct V2 {
+    params: taste::population::Params,
+    /// Per universe index, z (`params.dim()` numbers).
+    z: Vec<f32>,
+    craft: Vec<f32>,
+    /// Works with traits or an embedding in the input files (the coverage row).
+    inputs: Vec<u64>,
+}
+
+impl V2 {
+    /// Missing inputs as the trainer fills them: traits → the mean of the works with traits,
+    /// embedding → none, craft → 0.
+    fn load(params: &Path, features: &Path, u: &Universe) -> anyhow::Result<V2> {
+        let params = taste::population::Params::from_json(&std::fs::read(params)?)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        let t = Matrix::read(&features.join("t.bin"))?;
+        let e = Matrix::read(&features.join("e.bin"))?;
+        let craft = Matrix::read(&features.join("craft.bin"))?;
+        anyhow::ensure!(
+            t.dim == params.t_dim && e.dim == params.e_dim && craft.dim == 1,
+            "V2 inputs do not match params.json"
+        );
+        let mut mean = vec![0f64; t.dim];
+        let mut n = 0usize;
+        for &k in &u.keys {
+            if let Some(row) = t.get(k) {
+                n += 1;
+                mean.iter_mut()
+                    .zip(row)
+                    .for_each(|(m, &x)| *m += f64::from(x));
+            }
+        }
+        let mean: Vec<f32> = mean.iter().map(|m| (m / n.max(1) as f64) as f32).collect();
+        let z: Vec<f32> = u
+            .keys
+            .par_iter()
+            .flat_map_iter(|&k| params.project(t.get(k).unwrap_or(&mean), e.get(k)))
+            .collect();
+        let craft = u
+            .keys
+            .iter()
+            .map(|&k| craft.get(k).map_or(0.0, |r| r[0]))
+            .collect();
+        let mut inputs: Vec<u64> = t.keys.iter().chain(&e.keys).copied().collect();
+        inputs.sort_unstable();
+        inputs.dedup();
+        Ok(V2 {
+            params,
+            z,
+            craft,
+            inputs,
+        })
+    }
+
+    fn row(&self, i: u32) -> &[f32] {
+        let d = self.params.dim();
+        &self.z[i as usize * d..(i as usize + 1) * d]
+    }
+
+    /// The anchors as the trainer builds them: the last `context` revealed reads in the
+    /// universe, verdicts against the top star band so far, reads counted from the last.
+    fn anchors(&self, rev: &Revealed) -> Vec<(u32, f32)> {
+        let reads: Vec<(u32, u8)> = rev
+            .ratings
+            .iter()
+            .zip(&rev.idx)
+            .filter_map(|(r, i)| i.map(|i| (i, r.stars)))
+            .collect();
+        let top = reads.iter().map(|r| r.1).max().unwrap_or(0);
+        let from = reads.len().saturating_sub(self.params.context);
+        reads[from..]
+            .iter()
+            .enumerate()
+            .map(|(j, &(i, stars))| {
+                let since = reads.len() - from - 1 - j;
+                let verdict = taste::population::verdict(stars, top);
+                (i, self.params.weight(verdict, since))
+            })
+            .collect()
+    }
+
+    fn score(&self, anchors: &[(u32, f32)], i: u32) -> f32 {
+        let anchors: Vec<taste::population::Anchor> = anchors
+            .iter()
+            .map(|&(j, w)| taste::population::Anchor { z: self.row(j), w })
+            .collect();
+        taste::population::score(&self.params, &anchors, self.row(i), self.craft[i as usize])
+    }
 }
 
 /// A content embedding over the universe.
@@ -181,6 +306,7 @@ enum Kind {
     I { recent: bool },
     Rp3(usize),
     Content { which: usize, recent: bool },
+    V2,
 }
 
 struct Bench<'a> {
@@ -192,6 +318,7 @@ struct Bench<'a> {
     pickup: &'a RowLists,
     lists: &'a graph::Lists,
     contents: &'a [ContentSet],
+    v2: Option<&'a V2>,
     hyper: Hyper,
     prior: Prior,
     seed: u64,
@@ -213,6 +340,7 @@ impl Bench<'_> {
                 self.contents[which].name,
                 if recent { ", recency-weighted" } else { "" }
             ),
+            Kind::V2 => "V2 (population scorer)".into(),
         }
     }
 }
@@ -228,6 +356,7 @@ enum Scorer<'a> {
     },
     Sparse(HashMap<u64, f32>),
     Content(&'a ContentSet, Option<Vec<f32>>),
+    V2(&'a V2, Vec<(u32, f32)>),
 }
 
 impl Scorer<'_> {
@@ -264,6 +393,7 @@ impl Scorer<'_> {
                     Some(q) => super::methods::dot(q, set.matrix.row(r as usize)),
                 }
             }
+            Scorer::V2(v2, anchors) => v2.score(anchors, i),
         }
     }
 }
@@ -351,6 +481,10 @@ fn scorer<'a>(b: &'a Bench, k: Kind, f: &'a Fits, rev: &Revealed) -> Scorer<'a> 
             let set = &b.contents[which];
             Scorer::Content(set, set.query(&rev.anchors(recent, false)))
         }
+        Kind::V2 => {
+            let v2 = b.v2.expect("V2 is measured only when loaded");
+            Scorer::V2(v2, v2.anchors(rev))
+        }
     }
 }
 
@@ -397,7 +531,8 @@ impl Stat {
 }
 
 /// (M2 score, CROWD score, verdict band) of one future rating.
-type TObs = (f64, f64, u8);
+/// (M2, CROWD, V2 (NaN without it), band) of one future rating.
+type TObs = (f64, f64, f64, u8);
 
 /// What one reader contributes.
 #[derive(Default)]
@@ -406,9 +541,12 @@ struct Out {
     all: HashMap<(Kind, usize), Stat>,
     far: HashMap<(Kind, usize), Stat>,
     next: HashMap<(Kind, usize), Stat>,
+    /// Time cut only: MP-AUC on loves of works first published from T0's year / before it.
+    new_works: HashMap<(Kind, usize), Stat>,
+    old_works: HashMap<(Kind, usize), Stat>,
     /// (recent kind, n): recent minus uniform on the next loves, per reader.
     recency: HashMap<(Kind, usize), Stat>,
-    /// Per n: (M2 score, CROWD score, band) of each future rating with an M2 vector.
+    /// Per n: (M2, CROWD, V2, band) of each future rating with an M2 vector.
     t: HashMap<usize, Vec<TObs>>,
     /// Ranking rows at N_MAIN, per kind.
     rank: HashMap<Kind, RankStat>,
@@ -490,6 +628,8 @@ impl Out {
             (&mut self.all, o.all),
             (&mut self.far, o.far),
             (&mut self.next, o.next),
+            (&mut self.new_works, o.new_works),
+            (&mut self.old_works, o.old_works),
             (&mut self.recency, o.recency),
         ] {
             for (k, v) in theirs {
@@ -547,7 +687,7 @@ fn top_of(scores: &[f32], candidates: &[u32], k: usize) -> Vec<u32> {
     items.into_iter().map(|(_, i)| i).collect()
 }
 
-fn measure_reader(b: &Bench, user: &User, ranked: bool) -> Out {
+fn measure_reader(b: &Bench, user: &User, ranked: bool, cut: Option<&TimeCut>) -> Out {
     let mut out = Out::default();
     let u = b.u;
     let read: HashSet<u32> = user.ratings.iter().filter_map(|r| u.find(r.work)).collect();
@@ -576,11 +716,16 @@ fn measure_reader(b: &Bench, user: &User, ranked: bool) -> Out {
             out.repeat[1].add(ser.mean());
         }
     }
+    // Without a time cut the first n reads are revealed; with one, the last n before T0.
+    let before = cut.map(|c| user.ratings.iter().take_while(|r| r.day < c.day).count());
     for &n in &NS {
-        if user.ratings.len() <= n {
-            continue;
-        }
-        let (revealed, future) = user.ratings.split_at(n);
+        let (revealed, future) = match before {
+            None if user.ratings.len() > n => user.ratings.split_at(n),
+            Some(at) if at >= n && at < user.ratings.len() => {
+                (&user.ratings[at - n..at], &user.ratings[at..])
+            }
+            _ => continue,
+        };
         let rev = Revealed {
             ratings: revealed,
             idx: revealed.iter().map(|r| u.find(r.work)).collect(),
@@ -672,6 +817,7 @@ fn measure_reader(b: &Bench, user: &User, ranked: bool) -> Out {
         let f = fits(b, revealed);
 
         // T(n): every future rating with an M2 vector.
+        let v2_anchors = b.v2.map(|v2| v2.anchors(&rev));
         let t = out.t.entry(n).or_default();
         for r in future {
             if let Some(row) = b.space.row_of(r.work)
@@ -681,7 +827,11 @@ fn measure_reader(b: &Bench, user: &User, ranked: bool) -> Out {
                     + b.hyper.agree * f.personal.agree.get(taste::Row(row), b.hyper.agree_shrink);
                 let crowd = f.crowd.utility(b.crowd.vector(row));
                 let band = data::verdict(r.stars).level() as u8;
-                t.push((m2, crowd, band));
+                let v2 = match (b.v2, &v2_anchors, u.find(r.work)) {
+                    (Some(v2), Some(a), Some(i)) => f64::from(v2.score(a, i)),
+                    _ => f64::NAN,
+                };
+                t.push((m2, crowd, v2, band));
             }
         }
 
@@ -690,6 +840,7 @@ fn measure_reader(b: &Bench, user: &User, ranked: bool) -> Out {
             let s = scorer(b, k, &f, &rev);
             let (mut all, mut far_s, mut next) =
                 (Stat::default(), Stat::default(), Stat::default());
+            let (mut new_w, mut old_w) = (Stat::default(), Stat::default());
             for (j, (&p, negs)) in loves.iter().zip(&negatives).enumerate() {
                 let ps = s.score(b, p);
                 let ns: Vec<f32> = negs.iter().map(|&i| s.score(b, i)).collect();
@@ -701,6 +852,13 @@ fn measure_reader(b: &Bench, user: &User, ranked: bool) -> Out {
                     if j < NEXT_LOVES {
                         next.add(a);
                     }
+                    if let Some(c) = cut {
+                        if u.year[p as usize].is_some_and(|y| y >= c.year) {
+                            new_w.add(a);
+                        } else {
+                            old_w.add(a);
+                        }
+                    }
                 }
             }
             // Per reader: the mean over their loves, so every reader counts once.
@@ -708,6 +866,8 @@ fn measure_reader(b: &Bench, user: &User, ranked: bool) -> Out {
                 (&mut out.all, all),
                 (&mut out.far, far_s),
                 (&mut out.next, next),
+                (&mut out.new_works, new_w),
+                (&mut out.old_works, old_w),
             ] {
                 if stat.n > 0.0 {
                     map.entry((k, n)).or_default().add(stat.mean());
@@ -836,42 +996,117 @@ fn measure_reader(b: &Bench, user: &User, ranked: bool) -> Out {
     out
 }
 
-/// T(n): per reader, mean bits per future rating of M2 over CROWD; each method's calibration is
-/// fitted on the other half of the readers. Returns (T, M2 bits, CROWD bits), each per reader.
-fn t_of(per_reader: &[Vec<TObs>]) -> (Stat, Stat, Stat) {
-    let fold = |half: usize, pick: fn(&TObs) -> f64| {
-        let obs: Vec<ordinal::Obs> = per_reader
+/// The methods of the T(n) rows.
+#[derive(Clone, Copy)]
+enum TMethod {
+    M2,
+    V2,
+    /// CROWD's score (reader level + craft) plus w·V2, w chosen on the calibration half: the
+    /// population scorer has no reader level until the personal layer (step 6).
+    V2Level,
+}
+
+impl TMethod {
+    fn name(self) -> &'static str {
+        match self {
+            TMethod::M2 => "M2",
+            TMethod::V2 => "V2",
+            TMethod::V2Level => "V2 + CROWD's reader level",
+        }
+    }
+}
+
+/// T(n): per reader, mean bits per future rating of a method over CROWD, on the ratings the
+/// method scores; each calibration (and V2Level's w) is fitted on the other half of the readers.
+/// Returns (T, method bits, CROWD bits), each per reader.
+fn t_of(per_reader: &[Vec<TObs>], method: TMethod) -> (Stat, Stat, Stat) {
+    let crowd = |o: &TObs| o.1;
+    let finite = |o: &TObs| match method {
+        TMethod::M2 => o.0.is_finite(),
+        TMethod::V2 | TMethod::V2Level => o.2.is_finite(),
+    };
+    let per_reader: Vec<Vec<TObs>> = per_reader
+        .iter()
+        .map(|v| v.iter().copied().filter(|o| finite(o)).collect())
+        .collect();
+    let half = |h: usize| -> Vec<TObs> {
+        per_reader
             .iter()
             .enumerate()
-            .filter(|(r, _)| r % 2 == half)
-            .flat_map(|(_, v)| v.iter())
-            .map(|o| ordinal::Obs {
-                s: pick(o),
-                band: o.2,
-            })
-            .collect();
-        ordinal::Calibration::fit(&obs)
+            .filter(|(r, _)| r % 2 == h)
+            .flat_map(|(_, v)| v.iter().copied())
+            .collect()
     };
-    let m2 = [fold(0, |o| o.0), fold(1, |o| o.0)];
-    let crowd = [fold(0, |o| o.1), fold(1, |o| o.1)];
-    let (mut t, mut bits_m2, mut bits_crowd) = (Stat::default(), Stat::default(), Stat::default());
+    let halves = [half(0), half(1)];
+    let obs = |v: &[TObs], f: &dyn Fn(&TObs) -> f64| -> Vec<ordinal::Obs> {
+        v.iter()
+            .map(|o| ordinal::Obs { s: f(o), band: o.3 })
+            .collect()
+    };
+    let mean_ll = |c: &ordinal::Calibration, o: &[ordinal::Obs]| {
+        o.iter().map(|&x| c.p(x).ln()).sum::<f64>() / o.len().max(1) as f64
+    };
+    // Per half: the mixing weight (V2Level) and the method's calibration.
+    let fitted: Vec<(f64, ordinal::Calibration)> = halves
+        .iter()
+        .map(|v| {
+            let score = |w: f64| {
+                move |o: &TObs| match method {
+                    TMethod::M2 => o.0,
+                    TMethod::V2 => o.2,
+                    TMethod::V2Level => o.1 + w * o.2,
+                }
+            };
+            let w = match method {
+                TMethod::V2Level => {
+                    let sd = |f: fn(&TObs) -> f64| {
+                        let n = v.len().max(1) as f64;
+                        let m = v.iter().map(f).sum::<f64>() / n;
+                        (v.iter().map(|o| (f(o) - m).powi(2)).sum::<f64>() / n).sqrt()
+                    };
+                    let unit = sd(|o| o.1) / sd(|o| o.2).max(1e-12);
+                    std::iter::once(0.0)
+                        .chain((-5..=4).map(|k| unit * 2f64.powi(k)))
+                        .map(|w| {
+                            let o = obs(v, &score(w));
+                            (w, mean_ll(&ordinal::Calibration::fit(&o), &o))
+                        })
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                        .map_or(0.0, |x| x.0)
+                }
+                _ => 0.0,
+            };
+            (w, ordinal::Calibration::fit(&obs(v, &score(w))))
+        })
+        .collect();
+    let c = [
+        ordinal::Calibration::fit(&obs(&halves[0], &crowd)),
+        ordinal::Calibration::fit(&obs(&halves[1], &crowd)),
+    ];
+    let (mut t, mut bits_m, mut bits_crowd) = (Stat::default(), Stat::default(), Stat::default());
     for (r, v) in per_reader.iter().enumerate() {
         if v.is_empty() {
             continue;
         }
         // Calibrated on the other half.
         let other = 1 - r % 2;
-        let (mut a, mut c) = (0.0, 0.0);
+        let (w, m) = fitted[other];
+        let (mut a, mut b) = (0.0, 0.0);
         for o in v {
-            a += m2[other].p(ordinal::Obs { s: o.0, band: o.2 }).log2();
-            c += crowd[other].p(ordinal::Obs { s: o.1, band: o.2 }).log2();
+            let s = match method {
+                TMethod::M2 => o.0,
+                TMethod::V2 => o.2,
+                TMethod::V2Level => o.1 + w * o.2,
+            };
+            a += m.p(ordinal::Obs { s, band: o.3 }).log2();
+            b += c[other].p(ordinal::Obs { s: o.1, band: o.3 }).log2();
         }
         let len = v.len() as f64;
-        t.add((a - c) / len);
-        bits_m2.add(-a / len);
-        bits_crowd.add(-c / len);
+        t.add((a - b) / len);
+        bits_m.add(-a / len);
+        bits_crowd.add(-b / len);
     }
-    (t, bits_m2, bits_crowd)
+    (t, bits_m, bits_crowd)
 }
 
 /// Shares of catalogue works a method can score: all, first published 2018+, 2024+.
@@ -926,7 +1161,12 @@ struct Report {
     t: Vec<TRow>,
     recency: Vec<(String, usize, Stat)>,
     curated: Vec<curated::CaseResult>,
+    /// Time cut: (T0 year, per method).
+    time_cut: Option<(i32, Vec<TimeCutRow>)>,
 }
+
+/// A method's time-cut row: its name and per n, MP-AUC on new works and on older works.
+type TimeCutRow = (String, Vec<(usize, Stat, Stat)>);
 
 #[derive(Serialize)]
 struct MethodRow {
@@ -942,9 +1182,10 @@ struct MethodRow {
 
 #[derive(Serialize)]
 struct TRow {
+    method: &'static str,
     n: usize,
     t: Stat,
-    bits_m2: Stat,
+    bits: Stat,
     bits_crowd: Stat,
 }
 
@@ -973,7 +1214,13 @@ pub fn run(
     };
     let u = Universe::load(duck)?;
     tracing::info!(works = u.len(), "bench v2 universe loaded");
-    let mut users = readers(duck, options.users, config.interactions.seed)?;
+    let cut = options.time_cut.as_ref();
+    let mut users = readers(
+        duck,
+        options.users,
+        config.interactions.seed,
+        cut.and_then(|c| c.source.as_deref()),
+    )?;
     if let Some(max) = options.readers {
         users.truncate(max);
     }
@@ -1021,6 +1268,15 @@ pub fn run(
             recent: true,
         });
     }
+    let v2 = match &options.v2 {
+        Some((params, features)) => {
+            let v2 = V2::load(params, features, &u)?;
+            tracing::info!(dim = v2.params.dim(), "V2 population scorer loaded");
+            kinds.push(Kind::V2);
+            Some(v2)
+        }
+        None => None,
+    };
     let row: Vec<u32> = u
         .keys
         .iter()
@@ -1034,6 +1290,7 @@ pub fn run(
         pickup: &pickup,
         lists: &lists,
         contents: &contents,
+        v2: v2.as_ref(),
         hyper: config.model.clone(),
         prior,
         seed: config.interactions.seed,
@@ -1043,7 +1300,7 @@ pub fn run(
     let outs: Vec<Out> = users
         .par_iter()
         .enumerate()
-        .map(|(i, user)| measure_reader(&bench, user, i < options.rank_readers))
+        .map(|(i, user)| measure_reader(&bench, user, i < options.rank_readers, cut))
         .collect();
     let mut t_per_reader: HashMap<usize, Vec<Vec<TObs>>> = HashMap::new();
     let mut total = Out::default();
@@ -1056,16 +1313,24 @@ pub fn run(
         }
         total = total.merge(o);
     }
-    let t: Vec<TRow> = NS
+    let mut methods_t = vec![TMethod::M2];
+    if bench.v2.is_some() {
+        methods_t.extend([TMethod::V2, TMethod::V2Level]);
+    }
+    let t: Vec<TRow> = methods_t
         .iter()
-        .map(|&n| {
-            let (t, bits_m2, bits_crowd) = t_of(&t_per_reader[&n]);
-            TRow {
-                n,
-                t,
-                bits_m2,
-                bits_crowd,
-            }
+        .flat_map(|&method| {
+            let per = &t_per_reader;
+            NS.iter().map(move |&n| {
+                let (t, bits, bits_crowd) = t_of(&per[&n], method);
+                TRow {
+                    method: method.name(),
+                    n,
+                    t,
+                    bits,
+                    bits_crowd,
+                }
+            })
         })
         .collect();
 
@@ -1083,6 +1348,10 @@ pub fn run(
                 Kind::I { .. } | Kind::Rp3(_) => coverage(&catalogue, |w| graph.contains(w)),
                 Kind::Content { which, .. } => {
                     coverage(&catalogue, |w| contents[which].matrix.find(w).is_some())
+                }
+                Kind::V2 => {
+                    let inputs = &v2.as_ref().expect("V2 loaded").inputs;
+                    coverage(&catalogue, |w| inputs.binary_search(&w).is_ok())
                 }
             };
             MethodRow {
@@ -1122,6 +1391,25 @@ pub fn run(
         t,
         recency,
         curated,
+        time_cut: cut.map(|c| {
+            let rows = bench
+                .kinds
+                .iter()
+                .map(|&k| {
+                    let per_n = NS
+                        .iter()
+                        .map(|&n| {
+                            let get = |m: &HashMap<(Kind, usize), Stat>| {
+                                m.get(&(k, n)).copied().unwrap_or_default()
+                            };
+                            (n, get(&total.new_works), get(&total.old_works))
+                        })
+                        .collect();
+                    (bench.name(k), per_n)
+                })
+                .collect();
+            (c.year, rows)
+        }),
     };
     std::fs::write(
         model.join("bench-v2-tuning.json"),
@@ -1230,17 +1518,18 @@ fn markdown(r: &Report) -> String {
     }
     let _ = writeln!(
         s,
-        "\n## T(n): bits per future rating, M2 over CROWD (cross-fitted calibration; paired SE)\n"
+        "\n## T(n): bits per future rating, each method over CROWD on the ratings it scores (cross-fitted calibration; paired SE)\n"
     );
-    let _ = writeln!(s, "| n | T(n) | M2 bits | CROWD bits |");
-    let _ = writeln!(s, "|---|---|---|---|");
+    let _ = writeln!(s, "| Method | n | T(n) | method bits | CROWD bits |");
+    let _ = writeln!(s, "|---|---|---|---|---|");
     for t in &r.t {
         let _ = writeln!(
             s,
-            "| {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} |",
+            t.method,
             t.n,
             t.t.show(),
-            t.bits_m2.show(),
+            t.bits.show(),
             t.bits_crowd.show()
         );
     }
@@ -1276,6 +1565,24 @@ fn markdown(r: &Report) -> String {
             k.author_repeat.mean(),
             k.series_repeat.mean()
         );
+    }
+    if let Some((year, rows)) = &r.time_cut {
+        let _ = writeln!(
+            s,
+            "\n## Time cut T0: the last n reads before T0 revealed; MP-AUC on future loves of works first published from {year} (new) and before (older); the floor is new ≥ 0.9 × older\n"
+        );
+        let _ = writeln!(
+            s,
+            "| Method | new n=5 | older n=5 | new n=20 | older n=20 | new n=50 | older n=50 |"
+        );
+        let _ = writeln!(s, "|---|---|---|---|---|---|---|");
+        for (name, per_n) in rows {
+            let cells: Vec<String> = per_n
+                .iter()
+                .flat_map(|(_, new, old)| [new.show(), old.show()])
+                .collect();
+            let _ = writeln!(s, "| {name} | {} |", cells.join(" | "));
+        }
     }
     s.push_str(&curated::markdown(&r.curated));
     s

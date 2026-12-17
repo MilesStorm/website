@@ -106,6 +106,19 @@ enum Command {
         /// The curated suite.
         #[arg(long)]
         curated: Option<PathBuf>,
+        /// The population scorer's params.json (services/kindred/train); needs --v2-features.
+        #[arg(long, requires = "v2_features")]
+        v2_params: Option<PathBuf>,
+        /// The population scorer's per-work inputs: t.bin, e.bin, craft.bin.
+        #[arg(long, requires = "v2_params")]
+        v2_features: Option<PathBuf>,
+        /// Time-cut evaluation at T0 (YYYY-MM-DD): the last n reads before T0 revealed, MP-AUC on
+        /// new (published from T0's year) and older works.
+        #[arg(long)]
+        time_cut: Option<chrono::NaiveDate>,
+        /// With --time-cut: only ratings from this source (e.g. amazon).
+        #[arg(long, requires = "time_cut")]
+        cut_source: Option<String>,
     },
     /// Check the text embedding against the reference embeddings (the image runs this when it
     /// is built).
@@ -235,6 +248,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             rank_readers,
             content,
             curated,
+            v2_params,
+            v2_features,
+            time_cut,
+            cut_source,
         } => {
             let content = content
                 .iter()
@@ -250,6 +267,16 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 rank_readers,
                 content,
                 curated,
+                v2: v2_params.zip(v2_features),
+                time_cut: time_cut.map(|d| {
+                    use chrono::Datelike as _;
+                    bench::v2::TimeCut {
+                        day: (d - chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch"))
+                            .num_days() as f64,
+                        year: d.year(),
+                        source: cut_source,
+                    }
+                }),
             };
             let paths = build::Paths::new(&scratch);
             let report = world_build::trace::spawn_blocking("world.bench_v2", move || {

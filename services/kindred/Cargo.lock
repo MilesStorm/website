@@ -3640,6 +3640,7 @@ dependencies = [
  "rand_chacha",
  "rand_distr",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
