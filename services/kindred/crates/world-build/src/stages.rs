@@ -1,6 +1,7 @@
-//! The build's stages, in order (02-world-data.md §3): the SQL stages (ingest → identity →
-//! catalogue → series → popularity → interactions → aspects) run against the build's DuckDB
-//! file; the model stages (factors → embed → text-maps → vectors → prior → bench) are Rust and
+//! The build's stages, in order (02-world-data.md §3, 07-engine-v2.md §6): the SQL stages
+//! (ingest → identity → amazon → catalogue → series → popularity → interactions → aspects →
+//! evidence) run against the build's DuckDB file; the model stages (embed → factors → text-maps →
+//! vectors → neighbours → prior → bench) are Rust and
 //! keep their results in the scratch volume's `model/` directory. A stage writes a done-marker
 //! holding the hash of its inputs (the previous stage's hash, its SQL or code version, its
 //! variables and settings); a rerun skips a stage whose marker still matches, so a failed
@@ -35,7 +36,7 @@ pub struct Stage {
     pub rust: Option<RustStage>,
 }
 
-pub const STAGES: [Stage; 14] = [
+pub const STAGES: [Stage; 16] = [
     Stage {
         name: "ingest",
         sql: include_str!("../sql/ingest.sql"),
@@ -44,6 +45,11 @@ pub const STAGES: [Stage; 14] = [
     Stage {
         name: "identity",
         sql: include_str!("../sql/identity.sql"),
+        rust: None,
+    },
+    Stage {
+        name: "amazon",
+        sql: include_str!("../sql/amazon.sql"),
         rust: None,
     },
     Stage {
@@ -72,14 +78,21 @@ pub const STAGES: [Stage; 14] = [
         rust: Some(("1", crate::aspects::report_unmatched)),
     },
     Stage {
-        name: "factors",
-        sql: "",
-        rust: Some(("2", crate::factors::run)),
+        name: "evidence",
+        sql: include_str!("../sql/evidence.sql"),
+        rust: None,
     },
+    // Before factors: the content embedding needs only the evidence (and `--until embed` stops
+    // there without the factorization).
     Stage {
         name: "embed",
         sql: "",
-        rust: Some(("1", crate::embed::run)),
+        rust: Some(("2", crate::embed::run)),
+    },
+    Stage {
+        name: "factors",
+        sql: "",
+        rust: Some(("2", crate::factors::run)),
     },
     Stage {
         name: "text-maps",
@@ -123,6 +136,7 @@ const GOODREADS_FIELDS: [(&str, &[&str]); 4] = [
             "title_without_series",
             "language_code",
             "popular_shelves",
+            "description",
         ],
     ),
     (
@@ -149,6 +163,26 @@ const GOODREADS_FIELDS: [(&str, &[&str]); 4] = [
     ),
 ];
 
+/// Amazon Reviews 2023 fields each file must have (stage amazon).
+const AMAZON_FIELDS: [(&str, &[&str]); 4] = [
+    (
+        "az_meta_books",
+        &["parent_asin", "title", "author", "categories", "details"],
+    ),
+    (
+        "az_meta_kindle",
+        &["parent_asin", "title", "author", "categories", "details"],
+    ),
+    (
+        "az_books",
+        &["user_id", "parent_asin", "rating", "timestamp"],
+    ),
+    (
+        "az_kindle",
+        &["user_id", "parent_asin", "rating", "timestamp"],
+    ),
+];
+
 /// How long each stage took this run, `None` when it was skipped.
 pub type Durations = Vec<(String, Option<f64>)>;
 
@@ -165,6 +199,8 @@ pub struct Run<'a> {
     pub markers: PathBuf,
     pub sources: &'a [Source],
     pub inputs: &'a [InputFile],
+    /// Stop after this stage (`build --until`).
+    pub until: Option<&'a str>,
 }
 
 impl Run<'_> {
@@ -203,6 +239,17 @@ impl Run<'_> {
                 ),
                 ("not_a_book_titles", any(&c.catalogue.not_a_book_titles)),
                 ("not_a_book_subjects", any(&c.catalogue.not_a_book_subjects)),
+            ],
+            "amazon" => ["az_meta_books", "az_meta_kindle", "az_books", "az_kindle"]
+                .into_iter()
+                .map(|name| (name, self.source_path(name)))
+                .collect(),
+            "evidence" => vec![
+                (
+                    "min_description_chars",
+                    Value::Int(c.catalogue.min_description_chars),
+                ),
+                ("max_tags", Value::Int(c.evidence.max_tags)),
             ],
             "popularity" => vec![("prior_weight", Value::Float(c.popularity.prior_weight))],
             "interactions" => {
@@ -291,6 +338,9 @@ impl Run<'_> {
             if std::fs::read_to_string(&marker).is_ok_and(|done| done.trim() == hash) {
                 tracing::info!(stage = stage.name, "stage already done");
                 durations.push((stage.name.to_owned(), None));
+                if self.until == Some(stage.name) {
+                    break;
+                }
                 continue;
             }
             let _ = std::fs::remove_file(&marker);
@@ -302,6 +352,9 @@ impl Run<'_> {
             tracing::info!(stage = stage.name, seconds, "stage done");
             durations.push((stage.name.to_owned(), Some(seconds)));
             std::fs::write(&marker, &hash)?;
+            if self.until == Some(stage.name) {
+                break;
+            }
         }
         Ok(durations)
     }
@@ -319,6 +372,16 @@ impl Run<'_> {
                         .iter()
                         .find(|s| s.name == name)
                         .expect("a Goodreads source");
+                    check_fields(&download::path(self.downloads, source), fields)?;
+                }
+            }
+            "amazon" => {
+                for (name, fields) in AMAZON_FIELDS {
+                    let source = self
+                        .sources
+                        .iter()
+                        .find(|s| s.name == name)
+                        .expect("an Amazon source");
                     check_fields(&download::path(self.downloads, source), fields)?;
                 }
             }
@@ -505,6 +568,70 @@ mod tests {
             );
             assert_eq!(got, b, "{a}");
         }
+    }
+
+    #[test]
+    fn titles_and_names_normalise() {
+        let duck = duck();
+        for (a, b) in [
+            ("The Palace (Chateau Book 4)", "palace"),
+            (
+                "Harry Potter and the Philosopher's Stone: Book 1",
+                "harry potter and the philosophers stone",
+            ),
+            ("A Court of Thorns and Roses", "court of thorns and roses"),
+            ("Mother of Learning [Arc 1]", "mother of learning"),
+        ] {
+            let got: String = one(
+                &duck,
+                &format!("SELECT title_norm('{}')", a.replace('\'', "''")),
+            );
+            assert_eq!(got, b, "{a}");
+        }
+        for (a, b) in [
+            ("J.K. Rowling", "jkrowling"),
+            ("J. K. Rowling", "jkrowling"),
+            ("Honoré de Balzac", "honoredebalzac"),
+            ("小池一夫", "小池一夫"),
+        ] {
+            let got: String = one(&duck, &format!("SELECT name_norm('{a}')"));
+            assert_eq!(got, b, "{a}");
+        }
+    }
+
+    /// The Goodreads dump gives each Harry Potter book its own series id: one series all the
+    /// same (same name, same main author), and a same-named series by another author stays apart.
+    #[test]
+    fn series_are_keyed_by_name_and_author_not_goodreads_id() {
+        let duck = duck();
+        duck.exec(
+            "tables",
+            "CREATE TABLE gr_books AS SELECT * FROM (VALUES
+                 (1, 11, ['501'], 'Harry Potter and the Philosopher''s Stone (Harry Potter, #1)', 10),
+                 (2, 12, ['502'], 'Harry Potter and the Chamber of Secrets (Harry Potter, #2)', 10),
+                 (3, 13, ['503'], 'Harry Potter (Harry Potter, #1)', 10))
+                 t(book_id, work_id, series, title, ratings_count);
+             CREATE TABLE gr_work_map AS SELECT * FROM (VALUES (11, 100), (12, 101), (13, 200)) t(gr_work, ol_work);
+             CREATE TABLE gr_series AS SELECT * FROM (VALUES ('501', 'Harry Potter'), ('502', 'Harry Potter'), ('503', 'Harry Potter')) t(series_id, title);
+             CREATE TABLE ol_works AS SELECT * FROM (VALUES (100, [7]), (101, [8]), (102, [7]), (200, [9])) t(work, authors);
+             CREATE TABLE ol_authors AS SELECT * FROM (VALUES (7, 'J.K. Rowling'), (8, 'J. K. Rowling'), (9, 'Someone Else')) t(author, name);
+             CREATE TABLE ol_editions AS SELECT * FROM (VALUES (1, 102, ['eng'], ['Harry Potter #3'])) t(edition, work, languages, series);
+             CREATE TABLE series_overrides (work BIGINT, name VARCHAR, position DOUBLE);",
+        )
+        .unwrap();
+        duck.exec("series", include_str!("../sql/series.sql"))
+            .unwrap();
+        let key = |work: i64| -> String {
+            one(
+                &duck,
+                &format!("SELECT series_key FROM work_series WHERE work = {work}"),
+            )
+        };
+        assert_eq!(key(100), key(101), "two Goodreads ids, one series");
+        assert_eq!(key(100), key(102), "the Open Library string joins it");
+        assert_ne!(key(100), key(200), "another author's series of that name");
+        let position: f64 = one(&duck, "SELECT position FROM work_series WHERE work = 102");
+        assert_eq!(position, 3.0);
     }
 
     #[test]

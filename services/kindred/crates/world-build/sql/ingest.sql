@@ -40,6 +40,11 @@ SELECT
         lambda found_isbn: found_isbn IS NOT NULL)) AS isbns,
     list_filter(list_transform(coalesce(CAST(j -> '$.identifiers.goodreads' AS VARCHAR[]), []), lambda g: TRY_CAST(trim(g) AS BIGINT)),
                 lambda g: g IS NOT NULL) AS goodreads,
+    -- Amazon ids (ASINs: ten letters or digits; for print books the ISBN-10), how Kindle-only
+    -- editions are known (07-engine-v2.md §1, catalogue admission).
+    list_distinct(list_filter(
+        list_transform(coalesce(CAST(j -> '$.identifiers.amazon' AS VARCHAR[]), []), lambda a: upper(trim(a))),
+        lambda a: regexp_full_match(a, '[A-Z0-9]{10}'))) AS asins,
     list_transform(coalesce(CAST(j -> '$.languages' AS JSON[]), []), lambda l: replace(l ->> '$.key', '/languages/', '')) AS languages,
     TRY_CAST(j ->> '$.number_of_pages' AS INTEGER) AS pages,
     list_filter(coalesce(TRY_CAST(j -> '$.series' AS VARCHAR[]), []), lambda s: trim(s) <> '') AS series,
@@ -102,11 +107,13 @@ SELECT
     list_filter(coalesce(series, []), lambda s: s <> '') AS series,
     title,
     title_without_series,
-    nullif(language_code, '') AS language_code
+    nullif(language_code, '') AS language_code,
+    -- The blurb Goodreads showed in 2017 (stage evidence).
+    nullif(trim(description), '') AS description
 FROM read_json(getvariable('gr_books'), format = 'newline_delimited', compression = 'gzip',
                columns = {'book_id': 'VARCHAR', 'work_id': 'VARCHAR', 'isbn': 'VARCHAR', 'isbn13': 'VARCHAR',
                           'ratings_count': 'VARCHAR', 'series': 'VARCHAR[]', 'title': 'VARCHAR',
-                          'title_without_series': 'VARCHAR', 'language_code': 'VARCHAR'})
+                          'title_without_series': 'VARCHAR', 'language_code': 'VARCHAR', 'description': 'VARCHAR'})
 WHERE TRY_CAST(book_id AS BIGINT) IS NOT NULL;
 
 CREATE OR REPLACE TABLE gr_works AS

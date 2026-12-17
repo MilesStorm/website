@@ -80,11 +80,21 @@ pub fn stage_inputs(fixtures: &Path, downloads: &Path, sources: &[Source]) -> an
     };
     let synthetic = goodreads(&works, &ol("ol_editions"), &ol("ol_reading_log"))?;
     let interactions = interactions(&synthetic.planted);
+    let [meta_books, meta_kindle, az_books, az_kindle] = amazon(
+        &works,
+        &ol("ol_works"),
+        &ol("ol_editions"),
+        &ol("ol_authors"),
+    )?;
     for (name, lines) in [
         ("gr_books", synthetic.books),
         ("gr_works", synthetic.works),
         ("gr_series", synthetic.series),
         ("gr_interactions", interactions),
+        ("az_meta_books", meta_books),
+        ("az_meta_kindle", meta_kindle),
+        ("az_books", az_books),
+        ("az_kindle", az_kindle),
     ] {
         write_gz(&download::path(downloads, source(name)), &lines)?;
     }
@@ -322,6 +332,104 @@ pub fn goodreads(
     })
 }
 
+/// Synthetic Amazon Reviews 2023 files (metadata of Books and Kindle_Store, then their ratings)
+/// for the fixture works: a print item on an edition's ISBN-13 for every fifth work that has
+/// one, a Kindle item known only by its title and author for every seventh work, and one Kindle
+/// item that matches no work; three ratings on each item.
+pub fn amazon(
+    works: &FixtureWorks,
+    ol_works: &Path,
+    editions: &Path,
+    authors: &Path,
+) -> anyhow::Result<[Vec<Value>; 4]> {
+    let names: HashMap<String, String> = records(authors)?
+        .into_iter()
+        .filter_map(|a| {
+            Some((
+                a["key"].as_str()?.to_owned(),
+                a["name"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    let mut first_author: HashMap<u64, String> = HashMap::new();
+    for w in records(ol_works)? {
+        let key = w["key"]
+            .as_str()
+            .and_then(|k| k.parse::<world::WorkKey>().ok());
+        let author = w["authors"][0]["author"]["key"]
+            .as_str()
+            .and_then(|k| names.get(k));
+        if let (Some(key), Some(author)) = (key, author) {
+            first_author.insert(key.0, author.clone());
+        }
+    }
+    let mut isbn: HashMap<u64, String> = HashMap::new();
+    for e in records(editions)? {
+        let work = e["works"][0]["key"]
+            .as_str()
+            .and_then(|k| k.parse::<world::WorkKey>().ok());
+        if let (Some(work), Some(i)) = (work, e["isbn_13"][0].as_str()) {
+            isbn.entry(work.0).or_insert_with(|| i.to_owned());
+        }
+    }
+    let item = |asin: &str, title: &str, author: &str, isbn13: Option<&str>, category: &str| {
+        let mut details = json!({"Publication date": "May 25, 2021", "Language": "English"});
+        if let Some(i) = isbn13 {
+            details["ISBN 13"] = json!(i);
+        }
+        json!({
+            "main_category": "Books", "title": title, "subtitle": "Kindle Edition",
+            "author": {"name": author}, "average_rating": 4.5, "rating_number": 12,
+            "features": [format!("A synthetic blurb for {title}, long enough to read as one.")],
+            "description": [], "price": 4.99, "images": [], "videos": [], "store": format!("{author} (Author)"),
+            "categories": ["Books", category], "details": details, "parent_asin": asin, "bought_together": null
+        })
+    };
+    let rating = |user: usize, asin: &str, stars: u32| {
+        json!({"rating": f64::from(stars), "title": "", "text": "", "images": [], "asin": asin,
+               "parent_asin": asin, "user_id": format!("AZ{user:04}"), "timestamp": 1_600_000_000_000u64 + user as u64,
+               "helpful_vote": 0, "verified_purchase": true})
+    };
+    let (mut meta_books, mut meta_kindle, mut books, mut kindle) = (vec![], vec![], vec![], vec![]);
+    for (i, w) in works.work.iter().enumerate() {
+        let author = first_author.get(&w.key.0).map_or("Unknown", String::as_str);
+        if i % 5 == 0
+            && let Some(isbn13) = isbn.get(&w.key.0)
+        {
+            let asin = format!("P{i:09}");
+            meta_books.push(item(
+                &asin,
+                &w.title,
+                author,
+                Some(isbn13),
+                "Literature & Fiction",
+            ));
+            books.extend((0..3).map(|u| rating(i * 3 + u, &asin, 3 + (u as u32 % 3))));
+        }
+        if i % 7 == 0 && first_author.contains_key(&w.key.0) {
+            let asin = format!("B{i:09}");
+            let title = format!("{} (A Series Book 1)", w.title);
+            meta_kindle.push(item(
+                &asin,
+                &title,
+                author,
+                None,
+                "Science Fiction & Fantasy",
+            ));
+            kindle.extend((0..3).map(|u| rating(i * 3 + u, &asin, 4)));
+        }
+    }
+    meta_kindle.push(item(
+        "B999999999",
+        "Only On Kindle",
+        "Nobody Known",
+        None,
+        "Romance",
+    ));
+    kindle.extend((0..3).map(|u| rating(9000 + u, "B999999999", 5)));
+    Ok([meta_books, meta_kindle, books, kindle])
+}
+
 /// Synthetic readers of the fixture works, from a seeded low-rank model (02-world-data.md §10):
 /// each reader has a taste vector, rates a random subset of works in random order, and gives
 /// stars by how well the work's planted vector matches theirs. The benchmark must recover this
@@ -398,6 +506,7 @@ pub fn settings(
         overrides: overrides.clone(),
         aspects: aspects.clone(),
         fixture: true,
+        until: None,
     }
 }
 
@@ -446,7 +555,9 @@ pub async fn build_in(
         .iter()
         .map(|s| download::register_local(&downloads, s))
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let manifest = crate::build::assemble(scratch, out, &settings, &sources, &inputs).await?;
+    let manifest = crate::build::assemble(scratch, out, &settings, &sources, &inputs)
+        .await?
+        .expect("the fixture build runs every stage");
     crate::build::verify(out, config, acceptance, None).await?;
     Ok(manifest)
 }

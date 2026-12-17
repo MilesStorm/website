@@ -64,16 +64,20 @@ pub struct Settings {
     pub aspects: Aspects,
     /// The fixture world: the embedding stand-in instead of the model.
     pub fixture: bool,
+    /// Run the stages up to and including this one, then stop: no pack, verify or publish
+    /// (development, e.g. on a workstation: `build --offline --until embed`).
+    pub until: Option<String>,
 }
 
-/// The stages from ingest to pack: the world in `out`, with its manifest.
+/// The stages from ingest to pack: the world in `out`, with its manifest. `None` when
+/// `settings.until` stopped the stages early.
 pub async fn assemble(
     scratch: &Path,
     out: &Path,
     settings: &Settings,
     sources: &[Source],
     inputs: &[InputFile],
-) -> anyhow::Result<Manifest> {
+) -> anyhow::Result<Option<Manifest>> {
     let paths = Paths::new(scratch);
     let (settings, sources, inputs, out) = (
         settings.clone(),
@@ -101,8 +105,15 @@ pub async fn assemble(
             markers: paths.markers.clone(),
             sources: &sources,
             inputs: &inputs,
+            until: settings.until.as_deref(),
         };
         let mut durations = run.all()?;
+        if settings.until.is_some() {
+            for (stage, seconds) in &durations {
+                tracing::info!(stage, seconds, "stage time");
+            }
+            return Ok(None);
+        }
 
         if out.exists() {
             std::fs::remove_dir_all(&out)?;
@@ -136,7 +147,7 @@ pub async fn assemble(
         )?;
         // One log line with every number (no titles, PLAN.md rule 14).
         tracing::info!(report = %manifest.report, "build report");
-        Ok(manifest)
+        Ok(Some(manifest))
     })
     .await
 }
@@ -189,13 +200,15 @@ pub async fn verify_then_publish(
     }
 }
 
-/// `kindred-world build`.
+/// `kindred-world build`. `offline`: no downloads, the files already in the scratch volume's
+/// `downloads/` are the inputs (development).
 #[tracing::instrument(name = "world.build", skip_all)]
 pub async fn run(
     scratch: &Path,
     settings: &Settings,
     acceptance: &Acceptance,
     publish: bool,
+    offline: bool,
 ) -> anyhow::Result<()> {
     let config = &settings.config;
     let paths = Paths::new(scratch);
@@ -214,9 +227,21 @@ pub async fn run(
         std::time::Duration::from_secs(300),
     );
     let sources = download::sources(config);
-    let inputs = download::fetch_all(&client, &paths.downloads, &sources).await?;
+    let inputs = if offline {
+        sources
+            .iter()
+            .map(|s| download::local(&paths.downloads, s))
+            .collect::<anyhow::Result<Vec<_>>>()?
+    } else {
+        download::fetch_all(&client, &paths.downloads, &sources).await?
+    };
 
-    assemble(scratch, &paths.world, settings, &sources, &inputs).await?;
+    if assemble(scratch, &paths.world, settings, &sources, &inputs)
+        .await?
+        .is_none()
+    {
+        return Ok(());
+    }
     let sha = builder();
     let base = format!(
         "{}-{}",

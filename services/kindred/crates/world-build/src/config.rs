@@ -19,6 +19,7 @@ pub struct Config {
     pub interactions: Interactions,
     pub factors: Factors,
     pub aspects: AspectSettings,
+    pub evidence: Evidence,
     pub embed: Embed,
     pub text_maps: TextMaps,
     pub vectors: Vectors,
@@ -36,6 +37,7 @@ pub struct Sources {
     pub user_agent: String,
     pub openlibrary: OpenLibrary,
     pub goodreads: Goodreads,
+    pub amazon: Amazon,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -58,6 +60,17 @@ pub struct Goodreads {
     pub works: String,
     pub series: String,
     pub interactions: String,
+}
+
+/// Amazon Reviews 2023 (McAuley Lab): the Books and Kindle_Store reviews and item metadata.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Amazon {
+    pub base: String,
+    pub books: String,
+    pub kindle: String,
+    pub meta_books: String,
+    pub meta_kindle: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -127,16 +140,38 @@ pub struct AspectSettings {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Evidence {
+    /// Tags kept per work in `evidence.tags` (the strongest; every tag stays in `work_tags`).
+    pub max_tags: i64,
+}
+
+/// How a token-level model's output becomes one vector per text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pooling {
+    /// The first token's hidden state (BERT-style encoders).
+    Cls,
+    /// The last real token's hidden state (decoder embedders such as Qwen3-Embedding, whose
+    /// tokenizer ends every text with an end-of-text token).
+    LastToken,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Embed {
     pub model_dir: std::path::PathBuf,
+    /// The ONNX file in `model_dir` (its weights may be in a file next to it).
+    pub model_file: String,
     pub model_id: String,
+    pub pooling: Pooling,
+    /// The vector kept: the first `dimensions` of the model's output (Matryoshka truncation when
+    /// the model is wider), normalised after the cut.
     pub dimensions: usize,
     pub max_tokens: usize,
     pub batch: usize,
     /// At most this many tokens (texts × padded length) in one forward pass: long texts go
     /// through in smaller batches, so the GPU memory a pass needs is bounded (the card is shared).
     pub batch_tokens: usize,
-    pub max_subjects: usize,
     pub max_description_chars: usize,
 }
 

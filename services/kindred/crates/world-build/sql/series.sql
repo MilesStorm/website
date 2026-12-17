@@ -49,35 +49,55 @@ FROM (SELECT work, norm, number, mode(name) AS name,
       FROM scoped GROUP BY work, norm, number)
 WHERE rank = 1;
 
--- Authors of each Goodreads series' works, to tell series with the same name apart.
-CREATE OR REPLACE TABLE series_gr_authors AS
-SELECT DISTINCT g.series_id, g.norm, unnest(w.authors) AS author
-FROM series_gr g JOIN ol_works w ON w.work = g.work;
+-- 3. Merge. A series is its normalised name and an author, whichever source names it: the
+--    Goodreads dump gives one series many ids (each Harry Potter book its own), so ids are not
+--    keys. A work's Goodreads series wins over its Open Library string.
+CREATE OR REPLACE TABLE series_named AS
+SELECT g.work, g.norm, g.name,
+       coalesce(g.position, (SELECT o.number FROM series_ol o WHERE o.work = g.work AND o.norm = g.norm)) AS position,
+       0 AS source
+FROM series_gr g
+WHERE g.norm <> ''
+UNION ALL
+SELECT o.work, o.norm, o.name, o.number, 1
+FROM series_ol o
+WHERE o.work NOT IN (SELECT work FROM series_gr WHERE norm <> '');
 
--- 3. Merge: an Open Library series is the Goodreads one when the normalised names are equal and
---    they share an author; otherwise it is its own series (keyed by name and first author).
+-- The author a series is keyed by, by name (Open Library has one person under several author
+-- records): of the work's authors, the one with the most works under that series name (ties:
+-- the first in order). Same name and a shared main author: one series; a name two unrelated
+-- authors use: two.
+CREATE OR REPLACE TABLE series_work_authors AS
+SELECT s.work, s.norm, name_norm(n.name) AS author
+FROM series_named s
+JOIN (SELECT work, unnest(authors) AS author FROM ol_works) a ON a.work = s.work
+JOIN ol_authors n ON n.author = a.author
+WHERE name_norm(n.name) <> ''
+GROUP BY ALL;
+
+CREATE OR REPLACE TABLE series_authors AS
+SELECT norm, author, count(*) AS works FROM series_work_authors GROUP BY ALL;
+
 CREATE OR REPLACE TABLE work_series AS
-WITH ol_matched AS (
-    SELECT o.work, o.name, o.number,
-           (SELECT min(a.series_id) FROM series_gr_authors a
-            WHERE a.norm = o.norm AND list_contains(w.authors, a.author)) AS series_id,
-           o.norm, w.authors[1] AS first_author
-    FROM series_ol o JOIN ol_works w ON w.work = o.work
+WITH keyed AS (
+    SELECT s.work, s.norm, s.name, s.position, s.source, sa.author
+    FROM series_named s
+    LEFT JOIN series_work_authors a ON a.work = s.work AND a.norm = s.norm
+    LEFT JOIN series_authors sa ON sa.norm = s.norm AND sa.author = a.author
+    QUALIFY row_number() OVER (PARTITION BY s.work ORDER BY sa.works DESC NULLS LAST, sa.author) = 1
 ),
 merged AS (
-    SELECT g.work, 'gr:' || g.series_id AS series_key, g.name,
-           coalesce(g.position, (SELECT o.number FROM series_ol o WHERE o.work = g.work AND o.norm = g.norm)) AS position
-    FROM series_gr g
-    UNION ALL
-    SELECT o.work,
-           CASE WHEN o.series_id IS NOT NULL THEN 'gr:' || o.series_id ELSE 'ol:' || o.norm || ':' || coalesce(o.first_author, 0) END,
-           coalesce((SELECT g.title FROM gr_series g WHERE g.series_id = o.series_id), o.name),
-           o.number
-    FROM ol_matched o
-    WHERE o.work NOT IN (SELECT work FROM series_gr)
+    SELECT work, norm || ':' || coalesce(author, '') AS series_key, name, position, source FROM keyed
+),
+-- The name shown: the most common over the series' works, Goodreads' first.
+names AS (
+    SELECT series_key, arg_max(name, (source = 0, n)) AS name
+    FROM (SELECT series_key, name, source, count(*) AS n FROM merged GROUP BY ALL)
+    GROUP BY series_key
 )
 -- 4. Overrides win.
-SELECT m.work, m.series_key, m.name, m.position FROM merged m
+SELECT m.work, m.series_key, n.name, m.position
+FROM merged m JOIN names n USING (series_key)
 WHERE m.work NOT IN (SELECT work FROM series_overrides)
 UNION ALL
 SELECT work, 'override:' || series_norm(name), name, position FROM series_overrides;

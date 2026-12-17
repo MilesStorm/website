@@ -36,6 +36,14 @@ pub fn sources(config: &Config) -> Vec<Source> {
         file: file.to_owned(),
         once: false,
     };
+    let az = &config.sources.amazon;
+    // A published dataset, like Goodreads: downloaded once.
+    let amazon = |name, file: &str| Source {
+        name,
+        url: format!("{}/{file}", az.base),
+        file: file.rsplit('/').next().unwrap_or(file).to_owned(),
+        once: true,
+    };
     let once = |name, file: &str| Source {
         name,
         url: format!("{}/{file}", gr.base),
@@ -53,6 +61,10 @@ pub fn sources(config: &Config) -> Vec<Source> {
         once("gr_works", &gr.works),
         once("gr_series", &gr.series),
         once("gr_interactions", &gr.interactions),
+        amazon("az_meta_books", &az.meta_books),
+        amazon("az_meta_kindle", &az.meta_kindle),
+        amazon("az_books", &az.books),
+        amazon("az_kindle", &az.kindle),
     ]
 }
 
@@ -183,6 +195,16 @@ async fn fetch(client: &TracedClient, dir: &Path, source: &Source) -> anyhow::Re
     tokio::fs::write(meta_path(dir, source), serde_json::to_vec_pretty(&meta)?).await?;
     tracing::info!(input = source.name, bytes = size, "downloaded");
     Ok(meta.input(source))
+}
+
+/// A file already on disk, without asking the server (`build --offline`): its recorded size and
+/// SHA-256 when the record still matches, otherwise hashed now.
+pub fn local(dir: &Path, source: &Source) -> anyhow::Result<InputFile> {
+    match cached(dir, source) {
+        Some(meta) => Ok(meta.input(source)),
+        None => register_local(dir, source)
+            .with_context(|| format!("{} is not in {}", source.file, dir.display())),
+    }
 }
 
 /// Records files that were put in place without downloading (the fixture world).

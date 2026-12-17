@@ -28,6 +28,17 @@ series = "goodreads_book_series.json.gz"
 # Who shelved and rated what, with dates (M2: the collaborative block and the benchmark).
 interactions = "goodreads_interactions_dedup.json.gz"
 
+# Amazon Reviews 2023 (McAuley Lab, https://amazon-reviews-2023.github.io), Books and Kindle_Store:
+# item metadata (blurbs, categories, ISBNs, Kindle ASINs) and star ratings with reader and time.
+# Downloaded once. Its terms as Goodreads': research use, nothing derived leaves the cluster.
+# Review text is never read (07-engine-v2.md Revision 2).
+[sources.amazon]
+base = "https://mcauleylab.ucsd.edu/public_datasets/data/amazon_2023/raw"
+books = "review_categories/Books.jsonl.gz"
+kindle = "review_categories/Kindle_Store.jsonl.gz"
+meta_books = "meta_categories/meta_Books.jsonl.gz"
+meta_kindle = "meta_categories/meta_Kindle_Store.jsonl.gz"
+
 [duckdb]
 # DuckDB spills to the scratch volume above this.
 memory_limit = "6GB"
@@ -112,22 +123,32 @@ min_shelvings = 20.0
 # Unmatched shelf names printed by the stage, to extend aspects.toml with evidence.
 report_unmatched = 500
 
+[evidence]
+# Tags per work in the evidence summary and the embedded text (all of them stay in work_tags).
+max_tags = 20
+
 [embed]
-# Text embeddings for the text maps (03-engine.md §3). The model directory holds model.onnx and
-# tokenizer.json (in the image, services/kindred/Dockerfile). Without it only the fixture world
-# builds, with a seeded stand-in.
+# The content embedding e(i) (07-engine-v2.md §1, Revision 1 §7): one text per catalogue work,
+# its title, strongest tags and blurb (stage evidence), never reviews or author names. The model
+# directory holds the ONNX file and tokenizer.json (in the image, services/kindred/Dockerfile).
+# Without it only the fixture world builds, with a seeded stand-in.
+# BAAI/bge-small-en-v1.5 (MIT), CLS pooling, 128 tokens: the compute budget (Revision 2) is a
+# first full pass within about an hour on lambda's 4070 Ti, then only new or changed texts
+# monthly (cached by text). Measured on 20,000 catalogue texts (2026-12-17, GPU shared with
+# another job): bge-small 128 tokens 1,400 texts/s (4.9M works ~57 min); Qwen3-Embedding-0.6B
+# fp16 64 tokens 620/s (~131 min), 128 tokens 280/s (~5 h) — over budget.
 model_dir = "/opt/kindred/bge-small-en-v1.5"
+model_file = "model.onnx"
 model_id = "BAAI/bge-small-en-v1.5"
+pooling = "cls"
 dimensions = 384
-max_tokens = 512
-batch = 64
-# At most this many tokens in one forward pass (texts × padded length): a bounded share of eta's
-# shared 6 GB GPU. 8192 is 16 texts at max_tokens.
-batch_tokens = 8192
-# The text given to the model: title, authors, this many subjects, the description's first
-# characters.
-max_subjects = 10
-max_description_chars = 1500
+max_tokens = 128
+batch = 4096
+# At most this many tokens (texts × padded length) in one forward pass: a bounded share of eta's
+# shared 6 GB GPU.
+batch_tokens = 16384
+# The blurb's first characters in the embedded text (128 tokens hold about 500).
+max_description_chars = 600
 
 [text_maps]
 # Ridge strengths tried for each map; the best on a held-out tenth is used.

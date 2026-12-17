@@ -50,6 +50,14 @@ enum Command {
         /// Build and verify only; leave the bucket alone.
         #[arg(long)]
         no_publish: bool,
+        /// Use the files already in the scratch volume's downloads/ instead of downloading
+        /// (development).
+        #[arg(long)]
+        offline: bool,
+        /// Run the stages up to and including this one, then stop (no pack, verify or
+        /// publish; development).
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(world_build::stages::STAGES.map(|s| s.name)))]
+        until: Option<String>,
     },
     /// Build the fixture world from fixtures/ into an empty directory.
     Fixture {
@@ -183,14 +191,18 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Build {
             scratch,
             no_publish,
+            offline,
+            until,
         } => {
             let settings = build::Settings {
                 config,
                 overrides,
                 aspects,
                 fixture: false,
+                until,
             };
-            build::run(&scratch, &settings, &acceptance, !no_publish).await
+            let publish = !no_publish && settings.until.is_none();
+            build::run(&scratch, &settings, &acceptance, publish, offline).await
         }
         Command::Bench {
             scratch,

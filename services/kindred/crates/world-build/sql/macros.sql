@@ -54,3 +54,16 @@ CREATE OR REPLACE MACRO series_norm(n) AS
                 '^the ', ''),
             '\b(series|trilogy|saga|chronicles)\b', ' ', 'g'),
         '\s+', ' ', 'g'));
+
+-- A title made comparable across sources: lower case without accents, the subtitle or series
+-- note after ':' or an opening bracket dropped, only letters and digits, no leading article.
+CREATE OR REPLACE MACRO title_norm(t) AS
+    regexp_replace(
+        trim(regexp_replace(regexp_replace(
+            regexp_replace(lower(strip_accents(t)), '\s*[:(\[].*$', ''),
+            '[''’]', '', 'g'), '[^a-z0-9]+', ' ', 'g')),
+        '^(the|a|an) ', '');
+
+-- A person's name made comparable: 'J.K. Rowling', 'J. K. Rowling' and 'jk rowling' are equal.
+-- Letters of any script are kept ('小池一夫').
+CREATE OR REPLACE MACRO name_norm(n) AS regexp_replace(lower(strip_accents(n)), '[^\pL\pN]', '', 'g');

@@ -98,7 +98,11 @@ Every test builds it; nothing is downloaded.
 
 `fixtures/embedding-reference.json` holds the embedding model card's own embeddings of a few
 texts; `kindred-world embed-check` compares the Rust embedder with them, and the image runs it
-when it is built.
+when it is built. `tools/embedding_reference.py` regenerates it (after a model or `[embed]` change).
+
+On a workstation with the downloads already in `<scratch>/downloads/`, `kindred-world build
+--scratch <scratch> --offline --until <stage>` runs the stages up to one (no download, pack,
+verify or publish).
 
 ```sh
 cargo run -p world-build -- fixture --out /tmp/world

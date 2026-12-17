@@ -1,8 +1,10 @@
-//! Stage embed (02-world-data.md §3, 03-engine.md §3): a text embedding for every searchable
-//! work with a description, from `BAAI/bge-small-en-v1.5` through ONNX Runtime (`ort`), on the
-//! GPU when there is one. The text is the title, the authors, the first subjects and the start of
-//! the description. Embeddings are cached on the scratch volume by the SHA-256 of the model id
-//! and the text, so a monthly run embeds only new or changed texts. Writes `model/embeddings.bin`.
+//! Stage embed (07-engine-v2.md §1, Revision 1 §7): the content embedding e(i) of every
+//! catalogue work, from one uniform text — the title, the strongest tags and the start of the
+//! blurb (stage evidence), never reviews or author names — through ONNX Runtime (`ort`), on the
+//! GPU when there is one. The model is world.toml's [embed] (Qwen3-Embedding-0.6B, last-token
+//! pooling, cut to its first dimensions). Embeddings are cached on the scratch volume by the
+//! SHA-256 of the model id and the text, so a monthly run embeds only new or changed texts.
+//! Writes `model/embeddings.bin`.
 //!
 //! The fixture world uses a stand-in instead of the model (no download, no GPU in CI): the
 //! words of the text hashed into the same number of dimensions, so texts that share words are
@@ -16,7 +18,7 @@ use anyhow::{Context as _, bail};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-use crate::config::Embed;
+use crate::config::{Embed, Pooling};
 use crate::matrix::Matrix;
 use crate::stages::Run;
 
@@ -24,8 +26,7 @@ pub fn path(model: &Path) -> PathBuf {
     model.join("embeddings.bin")
 }
 
-/// The model's files inside `embed.model_dir`.
-pub const MODEL_FILE: &str = "model.onnx";
+/// The tokenizer inside `embed.model_dir` (the model file is `embed.model_file`).
 pub const TOKENIZER_FILE: &str = "tokenizer.json";
 
 pub fn run(run: &Run) -> anyhow::Result<()> {
@@ -64,6 +65,7 @@ pub fn run(run: &Run) -> anyhow::Result<()> {
     );
     // Similar lengths in one batch: less padding.
     missing.sort_by_key(|&i| texts[i].1.len());
+    let started = std::time::Instant::now();
     let mut done = 0usize;
     for chunk in missing.chunks(config.batch.max(1)) {
         let batch: Vec<&str> = chunk.iter().map(|&i| texts[i].1.as_str()).collect();
@@ -73,7 +75,8 @@ pub fn run(run: &Run) -> anyhow::Result<()> {
         }
         done += chunk.len();
         if done % 50_000 < chunk.len() {
-            tracing::info!(done, of = missing.len(), "embedding progress");
+            let per_second = done as f64 / started.elapsed().as_secs_f64().max(1e-9);
+            tracing::info!(done, of = missing.len(), per_second, "embedding progress");
         }
     }
     cache.flush()?;
@@ -89,28 +92,24 @@ pub fn run(run: &Run) -> anyhow::Result<()> {
     out.write(&path(&run.model))
 }
 
-/// (work, text) for every searchable work with a description.
+/// (work, text) for every catalogue work: title (and subtitle), tags, the blurb's start. The same
+/// recipe for every work, whatever it has (Revision 1 §7); no author names (07 §1: no author
+/// identity in φ).
 fn texts(run: &Run, config: &Embed) -> anyhow::Result<Vec<(u64, String)>> {
     let mut statement = run.duck.conn().prepare(
-        "SELECT work, title, array_to_string(authors, ', '),
-                array_to_string(subjects[1:?], ', '), left(description, ?)
-         FROM catalogue WHERE has_description ORDER BY work",
+        "SELECT work, title || coalesce(': ' || subtitle, ''), array_to_string(tags, ', '),
+                left(blurb, ?)
+         FROM evidence ORDER BY work",
     )?;
-    let rows = statement.query_map(
-        duckdb::params![
-            config.max_subjects as i64,
-            config.max_description_chars as i64
-        ],
-        |r| {
-            let work = r.get::<_, i64>(0)? as u64;
-            let parts: [Option<String>; 4] = [r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?];
-            Ok((work, text_of(&parts)))
-        },
-    )?;
+    let rows = statement.query_map(duckdb::params![config.max_description_chars as i64], |r| {
+        let work = r.get::<_, i64>(0)? as u64;
+        let parts: [Option<String>; 3] = [r.get(1)?, r.get(2)?, r.get(3)?];
+        Ok((work, text_of(&parts)))
+    })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Title, authors, subjects and description, one per line, empty ones left out.
+/// Title, tags and blurb, one per line, empty ones left out.
 pub fn text_of(parts: &[Option<String>]) -> String {
     parts
         .iter()
@@ -256,13 +255,22 @@ impl Cache {
 
 /// The embedding model and its tokenizer.
 pub struct Onnx {
-    /// The model file's SHA-256 and the token limit: part of the cache key, so a new model
-    /// revision or limit never reuses old embeddings.
+    /// The model file's SHA-256, the token limit and the pooling: part of the cache key, so a
+    /// new model revision or setting never reuses old embeddings.
     fingerprint: String,
     session: ort::session::Session,
+    /// Only the hidden states are computed out of the session (a decoder export also returns
+    /// its key/value cache, which would cost GPU memory per token).
+    options: ort::session::RunOptions<ort::session::HasSelectedOutputs>,
     tokenizer: tokenizers::Tokenizer,
-    /// The model takes `token_type_ids` too.
+    /// The model takes `token_type_ids` too (BERT-style encoders).
     token_types: bool,
+    /// The model takes `position_ids` (decoder exports).
+    position_ids: bool,
+    /// A decoder export's key/value cache inputs, given empty (no earlier tokens): name, element
+    /// type, shape with the batch and the past length left to fill.
+    past: Vec<(String, ort::value::TensorElementType, Vec<i64>)>,
+    pooling: Pooling,
 }
 
 pub enum Embedder {
@@ -270,11 +278,14 @@ pub enum Embedder {
     StandIn { dim: usize },
 }
 
+/// The model's token-level output.
+const HIDDEN: &str = "last_hidden_state";
+
 impl Embedder {
     /// The model from `config.model_dir`, on the GPU when ONNX Runtime's CUDA provider loads,
     /// otherwise on the CPU (02-world-data.md, D12).
     pub fn load(config: &Embed) -> anyhow::Result<Embedder> {
-        let model = config.model_dir.join(MODEL_FILE);
+        let model = config.model_dir.join(&config.model_file);
         let tokenizer = config.model_dir.join(TOKENIZER_FILE);
         if !model.exists() || !tokenizer.exists() {
             bail!(
@@ -292,16 +303,36 @@ impl Embedder {
             .map_err(|e| context("execution providers", &e))?
             .commit_from_file(&model)
             .map_err(|e| context("loading the embedding model", &e))?;
-        let token_types = session
-            .inputs()
-            .iter()
-            .any(|i| i.name() == "token_type_ids");
+        let has = |name: &str| session.inputs().iter().any(|i| i.name() == name);
+        let token_types = has("token_type_ids");
+        let position_ids = has("position_ids");
+        let mut past = Vec::new();
+        for input in session.inputs() {
+            if !input.name().starts_with("past_key_values") {
+                continue;
+            }
+            let dtype = input.dtype();
+            let (Some(ty), Some(shape)) = (dtype.tensor_type(), dtype.tensor_shape()) else {
+                bail!("model input {} is not a tensor", input.name());
+            };
+            past.push((input.name().to_owned(), ty, shape.iter().copied().collect()));
+        }
+        let output = if session.outputs().iter().any(|o| o.name() == HIDDEN) {
+            HIDDEN.to_owned()
+        } else {
+            session.outputs()[0].name().to_owned()
+        };
+        let options = ort::session::RunOptions::new()
+            .map_err(|e| context("run options", &e))?
+            .with_outputs(ort::session::OutputSelector::no_default().with(output));
         let (_, model_sha) = world::writer::hash_file(&model)?;
         let fingerprint = format!(
-            "{}@{}:{}",
+            "{}@{}:{}:{:?}:{}",
             config.model_id,
             &model_sha[..16],
-            config.max_tokens
+            config.max_tokens,
+            config.pooling,
+            config.dimensions
         );
         let mut tokenizer = tokenizers::Tokenizer::from_file(&tokenizer)
             .map_err(|e| context("loading the tokenizer", &e))?;
@@ -316,8 +347,12 @@ impl Embedder {
         Ok(Embedder::Model(Box::new(Onnx {
             fingerprint,
             session,
+            options,
             tokenizer,
             token_types,
+            position_ids,
+            past,
+            pooling: config.pooling,
         })))
     }
 
@@ -334,61 +369,7 @@ impl Embedder {
         let dim = config.dimensions;
         let mut out = match self {
             Embedder::StandIn { dim } => texts.iter().flat_map(|t| stand_in(t, *dim)).collect(),
-            Embedder::Model(onnx) => {
-                let Onnx {
-                    fingerprint: _,
-                    session,
-                    tokenizer,
-                    token_types,
-                } = onnx.as_mut();
-                let encodings = tokenizer
-                    .encode_batch(texts.to_vec(), true)
-                    .map_err(|e| anyhow::anyhow!("tokenizing: {e}"))?;
-                // The batch is padded to its longest text; split it so that no forward pass has
-                // more than `batch_tokens` tokens.
-                let len = encodings.first().map_or(1, |e| e.get_ids().len().max(1));
-                let per_pass = (config.batch_tokens / len).max(1);
-                let mut out = Vec::with_capacity(encodings.len() * dim);
-                for encodings in encodings.chunks(per_pass) {
-                    let batch = encodings.len();
-                    let len = encodings.first().map_or(0, |e| e.get_ids().len());
-                    let column = |f: &dyn Fn(&tokenizers::Encoding) -> &[u32]| -> Vec<i64> {
-                        encodings
-                            .iter()
-                            .flat_map(|e| f(e).iter().map(|&v| i64::from(v)))
-                            .collect()
-                    };
-                    let tensor = |values: Vec<i64>| {
-                        ort::value::Tensor::from_array(([batch, len], values))
-                            .map_err(|e| anyhow::anyhow!("input tensor: {e}"))
-                    };
-                    let ids = tensor(column(&|e| e.get_ids()))?;
-                    let mask = tensor(column(&|e| e.get_attention_mask()))?;
-                    let outputs = if *token_types {
-                        let types = tensor(column(&|e| e.get_type_ids()))?;
-                        session.run(ort::inputs![
-                            "input_ids" => ids,
-                            "attention_mask" => mask,
-                            "token_type_ids" => types
-                        ])
-                    } else {
-                        session.run(ort::inputs!["input_ids" => ids, "attention_mask" => mask])
-                    }
-                    .map_err(|e| anyhow::anyhow!("embedding forward pass: {e}"))?;
-                    let (shape, hidden) = outputs[0]
-                        .try_extract_tensor::<f32>()
-                        .map_err(|e| anyhow::anyhow!("embedding output: {e}"))?;
-                    if shape.len() != 3 || shape[2] as usize != dim || shape[0] as usize != batch {
-                        bail!("embedding output has shape {shape:?}");
-                    }
-                    let seq = shape[1] as usize;
-                    // CLS pooling: the first token's hidden state (the model card's pooling).
-                    for b in 0..batch {
-                        out.extend_from_slice(&hidden[b * seq * dim..b * seq * dim + dim]);
-                    }
-                }
-                out
-            }
+            Embedder::Model(onnx) => onnx.forward(texts, config)?,
         };
         for v in out.chunks_mut(dim) {
             normalise(v);
@@ -397,11 +378,114 @@ impl Embedder {
     }
 }
 
+impl Onnx {
+    fn forward(&mut self, texts: &[&str], config: &Embed) -> anyhow::Result<Vec<f32>> {
+        let dim = config.dimensions;
+        let encodings = self
+            .tokenizer
+            .encode_batch(texts.to_vec(), true)
+            .map_err(|e| anyhow::anyhow!("tokenizing: {e}"))?;
+        // The batch is padded (on the right) to its longest text; split it so that no forward
+        // pass has more than `batch_tokens` tokens.
+        let len = encodings.first().map_or(1, |e| e.get_ids().len().max(1));
+        let per_pass = (config.batch_tokens / len).max(1);
+        let mut out = Vec::with_capacity(encodings.len() * dim);
+        for encodings in encodings.chunks(per_pass) {
+            let batch = encodings.len();
+            let len = encodings.first().map_or(0, |e| e.get_ids().len());
+            let column = |f: &dyn Fn(&tokenizers::Encoding) -> &[u32]| -> Vec<i64> {
+                encodings
+                    .iter()
+                    .flat_map(|e| f(e).iter().map(|&v| i64::from(v)))
+                    .collect()
+            };
+            let tensor = |values: Vec<i64>| -> anyhow::Result<ort::value::DynValue> {
+                Ok(ort::value::Tensor::from_array(([batch, len], values))
+                    .map_err(|e| anyhow::anyhow!("input tensor: {e}"))?
+                    .into_dyn())
+            };
+            let mut inputs: Vec<(String, ort::value::DynValue)> = vec![
+                ("input_ids".into(), tensor(column(&|e| e.get_ids()))?),
+                (
+                    "attention_mask".into(),
+                    tensor(column(&|e| e.get_attention_mask()))?,
+                ),
+            ];
+            if self.token_types {
+                inputs.push((
+                    "token_type_ids".into(),
+                    tensor(column(&|e| e.get_type_ids()))?,
+                ));
+            }
+            if self.position_ids {
+                // Right padding: a text's real tokens are at 0..n, so positions are 0..len.
+                let positions = (0..batch).flat_map(|_| 0..len as i64).collect();
+                inputs.push(("position_ids".into(), tensor(positions)?));
+            }
+            for (name, ty, shape) in &self.past {
+                // Batch first, every other unknown dimension (the past length) empty.
+                let shape: Vec<i64> = shape
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &d)| match (i, d) {
+                        (0, _) => batch as i64,
+                        (_, d) if d < 0 => 0,
+                        (_, d) => d,
+                    })
+                    .collect();
+                let empty = ort::value::DynTensor::new(
+                    &ort::memory::Allocator::default(),
+                    *ty,
+                    ort::value::Shape::new(shape),
+                )
+                .map_err(|e| anyhow::anyhow!("empty past input: {e}"))?;
+                inputs.push((name.clone(), empty.into_dyn()));
+            }
+            let outputs = self
+                .session
+                .run_with_options(inputs, &self.options)
+                .map_err(|e| anyhow::anyhow!("embedding forward pass: {e}"))?;
+            let (shape, hidden) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| anyhow::anyhow!("embedding output: {e}"))?;
+            if shape.len() != 3 || (shape[2] as usize) < dim || shape[0] as usize != batch {
+                bail!("embedding output has shape {shape:?}");
+            }
+            let (seq, width) = (shape[1] as usize, shape[2] as usize);
+            for (b, encoding) in encodings.iter().enumerate() {
+                let token = match self.pooling {
+                    Pooling::Cls => 0,
+                    // The last real token (the tokenizer's end-of-text).
+                    Pooling::LastToken => {
+                        let real = encoding
+                            .get_attention_mask()
+                            .iter()
+                            .filter(|&&m| m == 1)
+                            .count();
+                        real.max(1) - 1
+                    }
+                };
+                let at = (b * seq + token) * width;
+                // The first `dim` of the hidden state: the model's own width for an encoder,
+                // the Matryoshka cut for a wider one.
+                out.extend_from_slice(&hidden[at..at + dim]);
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Reference embeddings of a few texts from the model card's own implementation
-/// (sentence-transformers, normalised CLS pooling), at the revision the image pins.
+/// (sentence-transformers: last-token pooling, cut to `dimensions`, normalised), at the revision
+/// the image pins.
 pub const REFERENCE: &str = include_str!("../../../fixtures/embedding-reference.json");
-/// Largest difference allowed in any number (03-engine.md §3).
-pub const PARITY: f32 = 1e-3;
+/// Largest difference allowed in any number. The reference is fp32 and the image's model fp16:
+/// rounding alone moves single numbers of a unit vector by about 1e-3 (measured 1.1e-3 on the
+/// reference texts), so each number may differ by 2e-3 and each whole vector must keep a
+/// cosine of at least MIN_COSINE with its reference (a wrong pooling, tokenizer or input breaks
+/// both by orders of magnitude).
+pub const PARITY: f32 = 2e-3;
+pub const MIN_COSINE: f32 = 0.9995;
 
 #[derive(Deserialize)]
 struct Reference {
@@ -425,6 +509,7 @@ pub fn check(config: &Embed) -> anyhow::Result<f32> {
     let texts: Vec<&str> = reference.texts.iter().map(String::as_str).collect();
     let got = embedder.embed(&texts, config)?;
     let mut worst = 0f32;
+    let mut cosine = 1f32;
     for (want, got) in reference
         .embeddings
         .iter()
@@ -434,10 +519,16 @@ pub fn check(config: &Embed) -> anyhow::Result<f32> {
         for (a, b) in want.iter().zip(got) {
             worst = worst.max((a - b).abs());
         }
+        cosine = cosine.min(want.iter().zip(got).map(|(a, b)| a * b).sum());
     }
+    tracing::info!(
+        worst = f64::from(worst),
+        cosine = f64::from(cosine),
+        "embedding against the reference"
+    );
     anyhow::ensure!(
-        worst <= PARITY,
-        "the embedding differs from the reference by {worst} (at most {PARITY})"
+        worst <= PARITY && cosine >= MIN_COSINE,
+        "the embedding differs from the reference by {worst} (at most {PARITY}), cosine {cosine} (at least {MIN_COSINE})"
     );
     Ok(worst)
 }
