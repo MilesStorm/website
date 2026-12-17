@@ -19,6 +19,12 @@ const WINDOW: usize = 400;
 /// A loved book with fewer works than this on either side (the very most popular of its band)
 /// has no matched negatives and is left out.
 const MIN_SIDE: usize = 60;
+/// The top-of-list evaluation (07-engine-v2.md Revision 1 §4): each love ranked in a pool of the
+/// `POOL` works nearest in popularity rank within its year band, `POOL / 2` on each side, plus
+/// [`NEGATIVES`] popularity-matched works of the same genre from any year (hard negatives).
+pub const POOL: usize = 10_000;
+/// No genre (no genre shelf or subject).
+pub const NO_GENRE: u16 = u16::MAX;
 
 pub struct Universe {
     /// Ascending.
@@ -30,12 +36,19 @@ pub struct Universe {
     pub band: Vec<u8>,
     /// Author ids, the work's first author first.
     pub authors: Vec<Vec<i64>>,
-    /// Index into `series_names`; `u32::MAX` without a series.
+    /// A dense series id; `u32::MAX` without a series. Keyed by the series name and the
+    /// work's first author, not by `work_series.series_key`: the Goodreads dump gives one series
+    /// many ids (each Harry Potter book has its own), so the key alone almost never repeats.
     pub series: Vec<u32>,
+    /// The genre aspect with the most shelvings and subjects ([`NO_GENRE`]: none).
+    pub genre: Vec<u16>,
     /// Per year band, its works by ascending popularity.
     by_band: HashMap<u8, Vec<u32>>,
     /// Each work's position in its band's list.
     pos: Vec<u32>,
+    /// Per genre, its works (all years) by ascending popularity, and each work's position there.
+    by_genre: HashMap<u16, Vec<u32>>,
+    gpos: Vec<u32>,
 }
 
 /// Year bands for matching: finer where most books are.
@@ -62,7 +75,9 @@ impl Universe {
              FROM catalogue c
              JOIN popularity p ON p.work = c.work
              JOIN ol_works w ON w.work = c.work
-             LEFT JOIN (SELECT work, min(series_key) AS series_key FROM work_series GROUP BY work) s
+             LEFT JOIN (SELECT s.work, min(lower(trim(s.name)) || ':' || coalesce(w.authors[1], 0)) AS series_key
+                        FROM work_series s JOIN ol_works w ON w.work = s.work
+                        GROUP BY s.work) s
                ON s.work = c.work
              WHERE c.gr_n > 0
              ORDER BY c.work",
@@ -76,8 +91,11 @@ impl Universe {
             band: Vec::new(),
             authors: Vec::new(),
             series: Vec::new(),
+            genre: Vec::new(),
             by_band: HashMap::new(),
             pos: Vec::new(),
+            by_genre: HashMap::new(),
+            gpos: Vec::new(),
         };
         let mut series_ids: HashMap<String, u32> = HashMap::new();
         while let Some(r) = rows.next()? {
@@ -103,6 +121,20 @@ impl Universe {
                 let next = series_ids.len() as u32;
                 *series_ids.entry(s).or_insert(next)
             }));
+        }
+        u.genre = vec![NO_GENRE; u.keys.len()];
+        let mut statement = duck.conn().prepare(
+            "SELECT work, k FROM (
+                 SELECT c.work, c.k,
+                        row_number() OVER (PARTITION BY c.work ORDER BY c.n DESC, c.k) AS r
+                 FROM aspect_counts c JOIN aspect_def d ON d.k = c.k AND d.grp = 'genre')
+             WHERE r = 1",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(r) = rows.next()? {
+            if let Some(i) = u.find(r.get::<_, i64>(0)? as u64) {
+                u.genre[i as usize] = r.get::<_, i32>(1)? as u16;
+            }
         }
         u.percentiles();
         u.build_bands();
@@ -138,6 +170,25 @@ impl Universe {
                 self.pos[i as usize] = p as u32;
             }
         }
+        for i in 0..self.keys.len() {
+            if self.genre[i] != NO_GENRE {
+                self.by_genre
+                    .entry(self.genre[i])
+                    .or_default()
+                    .push(i as u32);
+            }
+        }
+        self.gpos = vec![u32::MAX; self.keys.len()];
+        for list in self.by_genre.values_mut() {
+            list.sort_by(|&a, &b| {
+                self.popularity[a as usize]
+                    .total_cmp(&self.popularity[b as usize])
+                    .then(a.cmp(&b))
+            });
+            for (p, &i) in list.iter().enumerate() {
+                self.gpos[i as usize] = p as u32;
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -154,7 +205,12 @@ impl Universe {
 
     /// [`NEGATIVES`] works from the cell of `positive`, none of them in `read` (the reader's
     /// whole history), drawn without replacement.
-    pub fn negatives(&self, positive: u32, read: &HashSet<u32>, rng: &mut impl rand::Rng) -> Vec<u32> {
+    pub fn negatives(
+        &self,
+        positive: u32,
+        read: &HashSet<u32>,
+        rng: &mut impl rand::Rng,
+    ) -> Vec<u32> {
         let p = positive as usize;
         let list = &self.by_band[&self.band[p]];
         let at = self.pos[p] as usize;
@@ -175,6 +231,88 @@ impl Universe {
         }
         out
     }
+}
+
+impl Universe {
+    /// The top-of-list pool of `positive`: the [`POOL`] works around it in popularity rank in its
+    /// year band (half on each side) and [`NEGATIVES`] popularity-matched works of its genre from
+    /// other years, none of them in `read`. `None` when either part cannot be matched (the most
+    /// popular works of a band, works without a genre).
+    pub fn pool(
+        &self,
+        positive: u32,
+        read: &HashSet<u32>,
+        rng: &mut impl rand::Rng,
+    ) -> Option<Vec<u32>> {
+        let p = positive as usize;
+        let list = &self.by_band[&self.band[p]];
+        let at = self.pos[p] as usize;
+        let side = POOL / 2;
+        if at < side || list.len() - 1 - at < side || self.genre[p] == NO_GENRE {
+            return None;
+        }
+        let mut out: Vec<u32> = list[at - side..=at + side]
+            .iter()
+            .copied()
+            .filter(|&w| w != positive && !read.contains(&w))
+            .collect();
+        let in_pool = |w: u32| {
+            self.band[w as usize] == self.band[p]
+                && (self.pos[w as usize] as usize).abs_diff(at) <= side
+        };
+        let genre = &self.by_genre[&self.genre[p]];
+        let g = self.gpos[p] as usize;
+        let gside = (WINDOW / 2).min(g).min(genre.len() - 1 - g);
+        if gside < MIN_SIDE {
+            return None;
+        }
+        let cell = &genre[g - gside..=g + gside];
+        let mut seen: HashSet<u32> = HashSet::with_capacity(NEGATIVES * 2);
+        let (mut added, mut tries) = (0, 0);
+        while added < NEGATIVES && tries < NEGATIVES * 20 {
+            tries += 1;
+            let w = cell[rng.random_range(0..cell.len())];
+            if w != positive && !read.contains(&w) && !in_pool(w) && seen.insert(w) {
+                out.push(w);
+                added += 1;
+            }
+        }
+        (added == NEGATIVES).then_some(out)
+    }
+}
+
+/// Where one positive lands among negatives, ties broken uniformly at random (expectations).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    /// P(rank ≤ 3), P(rank ≤ 10).
+    pub hit3: f64,
+    pub hit10: f64,
+    /// Partial AUC over false-positive rates [0, 1%], divided by 1% (chance 0.005, perfect 1).
+    pub pauc: f64,
+}
+
+pub fn place(positive: f32, negatives: &[f32]) -> Option<Placement> {
+    if negatives.is_empty() {
+        return None;
+    }
+    let (mut above, mut ties) = (0usize, 0usize);
+    for &n in negatives {
+        if n > positive {
+            above += 1;
+        } else if n == positive {
+            ties += 1;
+        }
+    }
+    // Ranks above + 1 ..= above + ties + 1, equally likely.
+    let hit = |k: usize| (k.min(above + ties + 1).saturating_sub(above)) as f64 / (ties + 1) as f64;
+    // The positive's false-positive rate, ties half; the ROC of one positive is a step there.
+    const ALPHA: f64 = 0.01;
+    let fpr = (above as f64 + ties as f64 / 2.0) / negatives.len() as f64;
+    Some(Placement {
+        hit3: hit(3),
+        hit10: hit(10),
+        pauc: (ALPHA - fpr).max(0.0) / ALPHA,
+    })
 }
 
 /// AUC of one positive against its negatives: the share scored below it, ties half.
@@ -205,8 +343,28 @@ mod tests {
     }
 
     #[test]
+    fn placement_breaks_ties_evenly() {
+        // Two negatives above, the positive tied with four: ranks 3..=7 equally likely.
+        let negs = [5.0, 4.0, 1.0, 1.0, 1.0, 1.0, 0.0];
+        let p = place(1.0, &negs).unwrap();
+        assert!((p.hit3 - 0.2).abs() < 1e-12);
+        assert_eq!(p.hit10, 1.0);
+        assert_eq!(place(9.0, &[0.0; 200]).unwrap().pauc, 1.0);
+        assert_eq!(place(-1.0, &[0.0; 200]).unwrap().pauc, 0.0);
+        assert_eq!(place(-1.0, &[0.0; 200]).unwrap().hit10, 0.0);
+        assert_eq!(place(0.0, &[]), None);
+    }
+
+    #[test]
     fn bands_are_ordered() {
-        let years = [None, Some(1800), Some(1960), Some(2001), Some(2014), Some(2024)];
+        let years = [
+            None,
+            Some(1800),
+            Some(1960),
+            Some(2001),
+            Some(2014),
+            Some(2024),
+        ];
         let bands: Vec<u8> = years.iter().map(|&y| year_band(y)).collect();
         assert!(bands.windows(2).all(|w| w[0] < w[1]));
     }

@@ -68,7 +68,8 @@ pub struct CaseResult {
     pub top: usize,
     /// Lift and support of (first anchor → each expected book).
     pub lift: Vec<(f64, u64)>,
-    /// Per method: each expected book's rank (1 = first), `None` outside the universe.
+    /// Per method: each expected book's rank (1 = first; ties count half), `None` outside the
+    /// universe.
     pub ranks: Vec<(String, Vec<Option<usize>>)>,
 }
 
@@ -100,12 +101,20 @@ pub(super) fn run(duck: &Duck, b: &Bench, cases: &[Case]) -> anyhow::Result<Vec<
                 .map(|e| {
                     let i = b.u.find(e.0)?;
                     let mine = scores[i as usize];
-                    let above = scores
-                        .iter()
-                        .enumerate()
-                        .filter(|(j, s)| **s > mine && !skip.contains(&(*j as u32)))
-                        .count();
-                    Some(above + 1)
+                    // Ties broken at random, rounded down: a method that scores most books
+                    // alike (0 for I/RP3β off their lists) gets no credit for the tie.
+                    let (mut above, mut ties) = (0usize, 0usize);
+                    for (j, &x) in scores.iter().enumerate() {
+                        if j == i as usize || skip.contains(&(j as u32)) {
+                            continue;
+                        }
+                        if x > mine {
+                            above += 1;
+                        } else if x == mine {
+                            ties += 1;
+                        }
+                    }
+                    Some(above + ties / 2 + 1)
                 })
                 .collect();
             ranks.push((b.name(k), of));
@@ -132,9 +141,15 @@ pub fn markdown(results: &[CaseResult]) -> String {
     if results.is_empty() {
         return String::new();
     }
-    let mut s = String::from("\n## Curated suite: expected books within each case's top (hits / expected)\n\n");
+    let mut s = String::from(
+        "\n## Curated suite: expected books within each case's top (hits / expected)\n\n",
+    );
     let methods: Vec<&str> = results[0].ranks.iter().map(|(m, _)| m.as_str()).collect();
-    let _ = writeln!(s, "| Case | kind | lift (support) | {} |", methods.join(" | "));
+    let _ = writeln!(
+        s,
+        "| Case | kind | lift (support) | {} |",
+        methods.join(" | ")
+    );
     let _ = writeln!(s, "|---|---|---|{}", "---|".repeat(methods.len()));
     let mut totals = vec![Stat::default(); methods.len()];
     for r in results {
@@ -148,7 +163,10 @@ pub fn markdown(results: &[CaseResult]) -> String {
             .iter()
             .zip(totals.iter_mut())
             .map(|((_, ranks), total)| {
-                let hits = ranks.iter().filter(|x| x.is_some_and(|x| x <= r.top)).count();
+                let hits = ranks
+                    .iter()
+                    .filter(|x| x.is_some_and(|x| x <= r.top))
+                    .count();
                 total.add(hits as f64 / ranks.len().max(1) as f64);
                 let best = ranks.iter().flatten().min();
                 format!(
@@ -169,6 +187,10 @@ pub fn markdown(results: &[CaseResult]) -> String {
         );
     }
     let shares: Vec<String> = totals.iter().map(|t| format!("{:.2}", t.mean())).collect();
-    let _ = writeln!(s, "| **share of expected books hit** | | | {} |", shares.join(" | "));
+    let _ = writeln!(
+        s,
+        "| **share of expected books hit** | | | {} |",
+        shares.join(" | ")
+    );
     s
 }

@@ -71,7 +71,7 @@ impl Calibration {
             ll += p.ln();
             // d ln p / d theta_k for the cuts involved, then the chain to x.
             let mut dtheta = [0.0; 3];
-            if b + 1 <= 3 {
+            if b < 3 {
                 dtheta[b] += du / p;
             }
             if b >= 1 {
@@ -107,10 +107,7 @@ impl Calibration {
             }
             let hess = (hess + hess.transpose()) * 0.5;
             // Ascent direction: -H^-1 g when H is negative definite, the gradient otherwise.
-            let step = (-hess)
-                .cholesky()
-                .map(|c| c.solve(&g))
-                .unwrap_or_else(|| g);
+            let step = (-hess).cholesky().map(|c| c.solve(&g)).unwrap_or_else(|| g);
             let mut t = 1.0;
             let mut moved = false;
             for _ in 0..40 {

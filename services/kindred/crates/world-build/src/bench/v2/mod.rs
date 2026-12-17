@@ -1,8 +1,18 @@
 //! Bench v2 (07-engine-v2.md §5): measures taste with popularity taken out by construction.
 //!
-//! - **MP-AUC** (headline): each future *loved* book (5 stars) against 100 unread books from the
-//!   same popularity percentile and year band ([`universe`]), at n = 5, 20, 50 revealed ratings.
+//! - **Readers** (07-engine-v2.md Revision 1 §2, §5): each history ordered by when it was read
+//!   (read date, else start date, else shelving date), undated same-day bulk adds dropped; a
+//!   *loved* book is one in the reader's own top star band (their highest rating, at least 4).
+//! - **MP-AUC** (headline): each future loved book against 100 unread books from the same
+//!   popularity percentile and year band ([`universe`]), at n = 5, 20, 50 revealed ratings.
 //!   A method that only knows popularity scores 0.5.
+//! - **Top of the list** (Revision 1 §4), n = 20: each love ranked in a pool of 10,000
+//!   popularity- and year-matched books plus 100 same-genre popularity-matched books; hit@3,
+//!   hit@10, partial AUC to 1% false positives.
+//! - **Repeats** (Revision 1 §5): share of loves that share an author or series with what the
+//!   reader read before them (the targets the rules slots cover).
+//! - **Stretch** (Revision 1 §8): each method's top 10 among far, out-of-genre books against
+//!   random picks from the same candidates matched in popularity rank.
 //! - **Discovery**: MP-AUC on far loves (no revealed author, no revealed series).
 //! - **Recency**: MP-AUC on the next three loves; recency-weighted anchors against uniform ones,
 //!   paired per reader.
@@ -25,6 +35,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
+use rand::Rng as _;
 use rayon::prelude::*;
 use serde::Serialize;
 use taste::{Hyper, Prior};
@@ -47,6 +58,72 @@ const RECENT_HALF_LIFE: f64 = 5.0;
 const KEEP: usize = 200;
 /// The "next loves" of the recency row.
 const NEXT_LOVES: usize = 3;
+/// A day with at least this many undated shelvings is a bulk add (an import or a backfill):
+/// its order says nothing about reading order, so those ratings are dropped.
+const BULK_ADDS: i64 = 5;
+/// Stretch picks per reader.
+const STRETCH: usize = 10;
+/// A stretch pick's random twin comes from this many candidates nearest in popularity rank.
+const STRETCH_WINDOW: usize = 400;
+
+/// The benchmark readers, each history in reading order (Revision 1 §2): read date, else start
+/// date, else the shelving date; ratings with neither read nor start date on a day with
+/// [`BULK_ADDS`] or more such ratings are dropped.
+fn readers(duck: &Duck, which: Users, seed: u64) -> anyhow::Result<Vec<User>> {
+    let filter = match which {
+        Users::Test => "b.role = 'test'",
+        Users::Tuning => "b.role = 'tuning'",
+        Users::Gate => "b.role = 'test' AND b.gate",
+    };
+    let mut statement = duck.conn().prepare(&format!(
+        "WITH r AS (
+             SELECT b.user, b.role = 'tuning' AS tuning, b.gate, r.work, r.rating, r.added,
+                    coalesce(r.read_at, r.started_at) AS dated,
+                    coalesce(r.read_at, r.started_at, r.added) AS t
+             FROM bench_users b JOIN ratings r ON r.user = b.user
+             WHERE {filter}
+         ),
+         counted AS (
+             SELECT *, sum(CASE WHEN dated IS NULL THEN 1 ELSE 0 END)
+                         OVER (PARTITION BY user, CAST(added AS DATE)) AS undated_that_day
+             FROM r
+         )
+         SELECT user, tuning, gate, work, rating, epoch(t) / 86400.0
+         FROM counted
+         WHERE dated IS NOT NULL OR undated_that_day < {BULK_ADDS}
+         ORDER BY user, t NULLS LAST, md5(user || ':' || work || ':' || {seed}), work"
+    ))?;
+    let mut rows = statement.query([])?;
+    let mut out: Vec<User> = Vec::new();
+    while let Some(r) = rows.next()? {
+        let id: i32 = r.get(0)?;
+        if out.last().is_none_or(|u| u.id != id) {
+            out.push(User {
+                id,
+                tuning: r.get(1)?,
+                gate: r.get(2)?,
+                ratings: Vec::new(),
+            });
+        }
+        out.last_mut().expect("pushed").ratings.push(Rating {
+            work: r.get::<_, i64>(3)? as u64,
+            stars: r.get::<_, i8>(4)? as u8,
+            day: r.get::<_, Option<f64>>(5)?.unwrap_or(f64::NAN),
+        });
+    }
+    Ok(out)
+}
+
+/// The reader's top star band: their highest rating when it is at least 4 (else nothing is
+/// loved).
+fn top_band(user: &User) -> u8 {
+    user.ratings
+        .iter()
+        .map(|r| r.stars)
+        .max()
+        .filter(|&s| s >= 4)
+        .unwrap_or(u8::MAX)
+}
 
 pub struct Options {
     pub users: Users,
@@ -236,7 +313,10 @@ struct Fits {
 fn fits(b: &Bench, revealed: &[Rating]) -> Fits {
     let now = revealed.last().map_or(f64::NAN, |r| r.day);
     let shown = placed(b.space, revealed);
-    let events: Vec<taste::Event> = shown.iter().map(|(row, r)| read_event(*row, r, now)).collect();
+    let events: Vec<taste::Event> = shown
+        .iter()
+        .map(|(row, r)| read_event(*row, r, now))
+        .collect();
     Fits {
         m2: taste::fit(&events, b.space, &b.hyper, &b.prior),
         crowd: taste::fit(&events, b.crowd, &b.hyper, &b.prior),
@@ -316,6 +396,9 @@ impl Stat {
     }
 }
 
+/// (M2 score, CROWD score, verdict band) of one future rating.
+type TObs = (f64, f64, u8);
+
 /// What one reader contributes.
 #[derive(Default)]
 struct Out {
@@ -326,11 +409,58 @@ struct Out {
     /// (recent kind, n): recent minus uniform on the next loves, per reader.
     recency: HashMap<(Kind, usize), Stat>,
     /// Per n: (M2 score, CROWD score, band) of each future rating with an M2 vector.
-    t: HashMap<usize, Vec<(f64, f64, u8)>>,
+    t: HashMap<usize, Vec<TObs>>,
     /// Ranking rows at N_MAIN, per kind.
     rank: HashMap<Kind, RankStat>,
     /// Loves at N_MAIN, and those with matched negatives.
     loves: [f64; 2],
+    /// Top of the list at N_MAIN, per kind.
+    top: HashMap<Kind, TopStat>,
+    /// Loves at N_MAIN with a top-of-list pool.
+    pooled: f64,
+    /// Per reader: share of all loves sharing (author or series, series) with the reads before
+    /// them; the next love after N_MAIN sharing (author or series, series) with the revealed.
+    repeat: [Stat; 4],
+    /// Stretch at N_MAIN for ranked readers, per kind.
+    stretch: HashMap<Kind, StretchStat>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+struct TopStat {
+    hit3: Stat,
+    hit10: Stat,
+    pauc: Stat,
+}
+
+impl TopStat {
+    fn merge(&mut self, o: TopStat) {
+        self.hit3.merge(o.hit3);
+        self.hit10.merge(o.hit10);
+        self.pauc.merge(o.pauc);
+    }
+}
+
+/// Share of the stretch picks that are future loves / future reads: the method's, its
+/// popularity-matched random picks', and the paired difference.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+struct StretchStat {
+    love: Stat,
+    love_random: Stat,
+    love_diff: Stat,
+    read: Stat,
+    read_random: Stat,
+    read_diff: Stat,
+}
+
+impl StretchStat {
+    fn merge(&mut self, o: StretchStat) {
+        self.love.merge(o.love);
+        self.love_random.merge(o.love_random);
+        self.love_diff.merge(o.love_diff);
+        self.read.merge(o.read);
+        self.read_random.merge(o.read_random);
+        self.read_diff.merge(o.read_diff);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -374,17 +504,39 @@ impl Out {
         }
         self.loves[0] += o.loves[0];
         self.loves[1] += o.loves[1];
+        for (k, v) in o.top {
+            self.top.entry(k).or_default().merge(v);
+        }
+        self.pooled += o.pooled;
+        for (mine, theirs) in self.repeat.iter_mut().zip(o.repeat) {
+            mine.merge(theirs);
+        }
+        for (k, v) in o.stretch {
+            self.stretch.entry(k).or_default().merge(v);
+        }
         self
     }
 }
 
 /// The top `k` universe works by score, excluding `skip`; ties to the lower index.
 fn top_k(scores: &[f32], skip: &HashSet<u32>, k: usize) -> Vec<u32> {
-    let mut items: Vec<(f32, u32)> = scores
+    let all: Vec<u32> = (0..scores.len() as u32)
+        .filter(|i| !skip.contains(i))
+        .collect();
+    top_of(scores, &all, k)
+}
+
+/// The top `k` of `candidates` by score; ties to the lower index.
+fn top_of(scores: &[f32], candidates: &[u32], k: usize) -> Vec<u32> {
+    if k == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut items: Vec<(f32, u32)> = candidates
         .iter()
-        .enumerate()
-        .filter(|(i, _)| !skip.contains(&(*i as u32)))
-        .map(|(i, &s)| (if s.is_nan() { f32::NEG_INFINITY } else { s }, i as u32))
+        .map(|&i| {
+            let s = scores[i as usize];
+            (if s.is_nan() { f32::NEG_INFINITY } else { s }, i)
+        })
         .collect();
     let order = |a: &(f32, u32), b: &(f32, u32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
     if items.len() > k {
@@ -399,6 +551,31 @@ fn measure_reader(b: &Bench, user: &User, ranked: bool) -> Out {
     let mut out = Out::default();
     let u = b.u;
     let read: HashSet<u32> = user.ratings.iter().filter_map(|r| u.find(r.work)).collect();
+    let band_top = top_band(user);
+    // Repeats over the whole history: each love against everything read before it.
+    {
+        let (mut seen_authors, mut seen_series) = (HashSet::new(), HashSet::new());
+        let (mut any, mut ser) = (Stat::default(), Stat::default());
+        for r in &user.ratings {
+            let Some(i) = u.find(r.work) else { continue };
+            let (a, s) = (&u.authors[i as usize], u.series[i as usize]);
+            if r.stars == band_top {
+                let same_series = s != u32::MAX && seen_series.contains(&s);
+                any.add(f64::from(u8::from(
+                    same_series || a.iter().any(|x| seen_authors.contains(x)),
+                )));
+                ser.add(f64::from(u8::from(same_series)));
+            }
+            seen_authors.extend(a.iter().copied());
+            if s != u32::MAX {
+                seen_series.insert(s);
+            }
+        }
+        if any.n > 0.0 {
+            out.repeat[0].add(any.mean());
+            out.repeat[1].add(ser.mean());
+        }
+    }
     for &n in &NS {
         if user.ratings.len() <= n {
             continue;
@@ -421,7 +598,7 @@ fn measure_reader(b: &Bench, user: &User, ranked: bool) -> Out {
         let mut seen = HashSet::new();
         let loves: Vec<u32> = future
             .iter()
-            .filter(|r| r.stars == 5)
+            .filter(|r| r.stars == band_top)
             .filter_map(|r| u.find(r.work))
             .filter(|i| !revealed_idx.contains(i) && seen.insert(*i))
             .collect();
@@ -430,8 +607,7 @@ fn measure_reader(b: &Bench, user: &User, ranked: bool) -> Out {
             .copied()
             .filter(|&i| {
                 u.authors[i as usize].iter().all(|a| !authors.contains(a))
-                    && (u.series[i as usize] == u32::MAX
-                        || !series.contains(&u.series[i as usize]))
+                    && (u.series[i as usize] == u32::MAX || !series.contains(&u.series[i as usize]))
             })
             .collect();
         let negatives: Vec<Vec<u32>> = loves
@@ -441,9 +617,57 @@ fn measure_reader(b: &Bench, user: &User, ranked: bool) -> Out {
                 u.negatives(p, &read, &mut r)
             })
             .collect();
+        let pools: Vec<Option<Vec<u32>>> = if n == N_MAIN {
+            loves
+                .iter()
+                .map(|&p| {
+                    let mut r = rng(b.seed, &[user.id as u64, n as u64, u.keys[p as usize], 1]);
+                    u.pool(p, &read, &mut r)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // Stretch candidates (ranked readers): far (no revealed author or series) and out of
+        // every revealed genre, by ascending popularity for the matched random picks.
+        let mut stretch_cands: Vec<u32> = Vec::new();
         if n == N_MAIN {
             out.loves[0] += loves.len() as f64;
             out.loves[1] += negatives.iter().filter(|x| !x.is_empty()).count() as f64;
+            out.pooled += pools.iter().filter(|x| x.is_some()).count() as f64;
+            if let Some(&first) = loves.first() {
+                let s = u.series[first as usize];
+                let same_series = s != u32::MAX && series.contains(&s);
+                let any = same_series
+                    || u.authors[first as usize]
+                        .iter()
+                        .any(|a| authors.contains(a));
+                out.repeat[2].add(f64::from(u8::from(any)));
+                out.repeat[3].add(f64::from(u8::from(same_series)));
+            }
+            if ranked {
+                let genres: HashSet<u16> = revealed_idx
+                    .iter()
+                    .map(|&i| u.genre[i as usize])
+                    .filter(|&g| g != universe::NO_GENRE)
+                    .collect();
+                for i in 0..u.len() as u32 {
+                    let x = i as usize;
+                    if u.genre[x] != universe::NO_GENRE
+                        && !genres.contains(&u.genre[x])
+                        && !revealed_idx.contains(&i)
+                        && (u.series[x] == u32::MAX || !series.contains(&u.series[x]))
+                        && u.authors[x].iter().all(|a| !authors.contains(a))
+                    {
+                        stretch_cands.push(i);
+                    }
+                }
+                stretch_cands.sort_by(|&a, &b| {
+                    u.popularity[a as usize]
+                        .total_cmp(&u.popularity[b as usize])
+                        .then(a.cmp(&b))
+                });
+            }
         }
         let f = fits(b, revealed);
 
@@ -462,9 +686,10 @@ fn measure_reader(b: &Bench, user: &User, ranked: bool) -> Out {
         }
 
         let mut next_by_kind: HashMap<Kind, f64> = HashMap::new();
-        for &k in &b.kinds {
+        for (ki, &k) in b.kinds.iter().enumerate() {
             let s = scorer(b, k, &f, &rev);
-            let (mut all, mut far_s, mut next) = (Stat::default(), Stat::default(), Stat::default());
+            let (mut all, mut far_s, mut next) =
+                (Stat::default(), Stat::default(), Stat::default());
             for (j, (&p, negs)) in loves.iter().zip(&negatives).enumerate() {
                 let ps = s.score(b, p);
                 let ns: Vec<f32> = negs.iter().map(|&i| s.score(b, i)).collect();
@@ -479,7 +704,11 @@ fn measure_reader(b: &Bench, user: &User, ranked: bool) -> Out {
                 }
             }
             // Per reader: the mean over their loves, so every reader counts once.
-            for (map, stat) in [(&mut out.all, all), (&mut out.far, far_s), (&mut out.next, next)] {
+            for (map, stat) in [
+                (&mut out.all, all),
+                (&mut out.far, far_s),
+                (&mut out.next, next),
+            ] {
                 if stat.n > 0.0 {
                     map.entry((k, n)).or_default().add(stat.mean());
                 }
@@ -487,9 +716,64 @@ fn measure_reader(b: &Bench, user: &User, ranked: bool) -> Out {
             if next.n > 0.0 {
                 next_by_kind.insert(k, next.mean());
             }
+            let mut ts = TopStat::default();
+            for (&p, pool) in loves.iter().zip(&pools) {
+                let Some(pool) = pool else { continue };
+                let ns: Vec<f32> = pool.iter().map(|&i| s.score(b, i)).collect();
+                if let Some(pl) = universe::place(s.score(b, p), &ns) {
+                    ts.hit3.add(pl.hit3);
+                    ts.hit10.add(pl.hit10);
+                    ts.pauc.add(pl.pauc);
+                }
+            }
+            if ts.hit3.n > 0.0 {
+                let t = out.top.entry(k).or_default();
+                t.hit3.add(ts.hit3.mean());
+                t.hit10.add(ts.hit10.mean());
+                t.pauc.add(ts.pauc.mean());
+            }
 
             if ranked && n == N_MAIN {
                 let scores: Vec<f32> = (0..u.len() as u32).map(|i| s.score(b, i)).collect();
+                let picks = top_of(&scores, &stretch_cands, STRETCH);
+                if !picks.is_empty() {
+                    let loved_later: HashSet<u32> = loves.iter().copied().collect();
+                    let read_later: HashSet<u32> = future
+                        .iter()
+                        .filter_map(|r| u.find(r.work))
+                        .filter(|i| !revealed_idx.contains(i))
+                        .collect();
+                    let mut r = rng(b.seed, &[user.id as u64, n as u64, ki as u64, 2]);
+                    // Each pick's random twin: a candidate among the STRETCH_WINDOW nearest to it
+                    // in popularity rank (half on each side, shifted inward at the ends).
+                    let random: Vec<u32> = picks
+                        .iter()
+                        .map(|&p| {
+                            let at = stretch_cands
+                                .binary_search_by(|&c| {
+                                    u.popularity[c as usize]
+                                        .total_cmp(&u.popularity[p as usize])
+                                        .then(c.cmp(&p))
+                                })
+                                .expect("a pick is a candidate");
+                            let w = STRETCH_WINDOW.min(stretch_cands.len());
+                            let lo = at.saturating_sub(w / 2).min(stretch_cands.len() - w);
+                            stretch_cands[lo + r.random_range(0..w)]
+                        })
+                        .collect();
+                    let share = |xs: &[u32], set: &HashSet<u32>| {
+                        xs.iter().filter(|i| set.contains(i)).count() as f64 / xs.len() as f64
+                    };
+                    let st = out.stretch.entry(k).or_default();
+                    let (ml, rl) = (share(&picks, &loved_later), share(&random, &loved_later));
+                    let (mr, rr) = (share(&picks, &read_later), share(&random, &read_later));
+                    st.love.add(ml);
+                    st.love_random.add(rl);
+                    st.love_diff.add(ml - rl);
+                    st.read.add(mr);
+                    st.read_random.add(rr);
+                    st.read_diff.add(mr - rr);
+                }
                 let top = top_k(&scores, &revealed_idx, 50);
                 let relevant: HashSet<u32> = future
                     .iter()
@@ -524,7 +808,7 @@ fn measure_reader(b: &Bench, user: &User, ranked: bool) -> Out {
                     .ratings
                     .iter()
                     .zip(&rev.idx)
-                    .filter(|(r, _)| r.stars == 5)
+                    .filter(|(r, _)| r.stars == band_top)
                     .filter_map(|(_, i)| i.map(|i| f64::from(u.pct[i as usize])))
                     .collect();
                 if !own.is_empty() {
@@ -554,8 +838,8 @@ fn measure_reader(b: &Bench, user: &User, ranked: bool) -> Out {
 
 /// T(n): per reader, mean bits per future rating of M2 over CROWD; each method's calibration is
 /// fitted on the other half of the readers. Returns (T, M2 bits, CROWD bits), each per reader.
-fn t_of(per_reader: &[Vec<(f64, f64, u8)>]) -> (Stat, Stat, Stat) {
-    let fold = |half: usize, pick: fn(&(f64, f64, u8)) -> f64| {
+fn t_of(per_reader: &[Vec<TObs>]) -> (Stat, Stat, Stat) {
+    let fold = |half: usize, pick: fn(&TObs) -> f64| {
         let obs: Vec<ordinal::Obs> = per_reader
             .iter()
             .enumerate()
@@ -634,6 +918,10 @@ struct Report {
     universe: usize,
     /// Share of loves (n = 20) with matched negatives.
     matched: f64,
+    /// Share of loves (n = 20) with a top-of-list pool.
+    pooled: f64,
+    /// See [`Out::repeat`].
+    repeat: [Stat; 4],
     methods: Vec<MethodRow>,
     t: Vec<TRow>,
     recency: Vec<(String, usize, Stat)>,
@@ -648,6 +936,8 @@ struct MethodRow {
     next: Stat,
     coverage: Coverage,
     rank: RankStat,
+    top: TopStat,
+    stretch: StretchStat,
 }
 
 #[derive(Serialize)]
@@ -683,7 +973,7 @@ pub fn run(
     };
     let u = Universe::load(duck)?;
     tracing::info!(works = u.len(), "bench v2 universe loaded");
-    let mut users = data::users(duck, options.users, config.interactions.seed)?;
+    let mut users = readers(duck, options.users, config.interactions.seed)?;
     if let Some(max) = options.readers {
         users.truncate(max);
     }
@@ -692,7 +982,10 @@ pub fn run(
         None => Vec::new(),
     };
     let graph = graph::Graph::load(duck)?;
-    tracing::info!(pairs = graph.pairs(), "co-reading graph loaded (benchmark readers left out)");
+    tracing::info!(
+        pairs = graph.pairs(),
+        "co-reading graph loaded (benchmark readers left out)"
+    );
     let mut queries: HashSet<u64> = users
         .iter()
         .flat_map(|u| u.ratings.iter().take(NS[NS.len() - 1]).map(|r| r.work))
@@ -752,7 +1045,7 @@ pub fn run(
         .enumerate()
         .map(|(i, user)| measure_reader(&bench, user, i < options.rank_readers))
         .collect();
-    let mut t_per_reader: HashMap<usize, Vec<Vec<(f64, f64, u8)>>> = HashMap::new();
+    let mut t_per_reader: HashMap<usize, Vec<Vec<TObs>>> = HashMap::new();
     let mut total = Out::default();
     for mut o in outs {
         for &n in &NS {
@@ -802,6 +1095,8 @@ pub fn run(
                 next: total.next.get(&(k, N_MAIN)).copied().unwrap_or_default(),
                 coverage: cov,
                 rank: total.rank.get(&k).copied().unwrap_or_default(),
+                top: total.top.get(&k).copied().unwrap_or_default(),
+                stretch: total.stretch.get(&k).copied().unwrap_or_default(),
             }
         })
         .collect();
@@ -809,7 +1104,10 @@ pub fn run(
     let recency: Vec<(String, usize, Stat)> = bench
         .kinds
         .iter()
-        .flat_map(|&k| NS.iter().filter_map(move |&n| rec.get(&(k, n)).map(|s| (k, n, *s))))
+        .flat_map(|&k| {
+            NS.iter()
+                .filter_map(move |&n| rec.get(&(k, n)).map(|s| (k, n, *s)))
+        })
         .map(|(k, n, s)| (bench.name(k), n, s))
         .collect();
     let curated = curated::run(duck, &bench, &cases)?;
@@ -818,6 +1116,8 @@ pub fn run(
         ranked_readers: options.rank_readers.min(users.len()),
         universe: u.len(),
         matched: total.loves[1] / total.loves[0].max(1.0),
+        pooled: total.pooled / total.loves[0].max(1.0),
+        repeat: total.repeat,
         methods,
         t,
         recency,
@@ -862,6 +1162,70 @@ fn markdown(r: &Report) -> String {
             m.coverage.all,
             m.coverage.from_2018,
             m.coverage.from_2024
+        );
+    }
+    let _ = writeln!(
+        s,
+        "\n## Top of the list, n = {N_MAIN}: each love ranked among {} books nearest in popularity rank in its year band plus {} popularity-matched books of its genre (other years); ties broken at random\n\nLoves with a pool: {:.1}% (the most popular {} of each band and works without a genre have none). Chance: hit@3 {:.5}, hit@10 {:.5}, pAUC@1% 0.005.\n",
+        universe::POOL,
+        universe::NEGATIVES,
+        100.0 * r.pooled,
+        universe::POOL / 2,
+        3.0 / (universe::POOL + universe::NEGATIVES) as f64,
+        10.0 / (universe::POOL + universe::NEGATIVES) as f64,
+    );
+    let _ = writeln!(s, "| Method | hit@3 | hit@10 | pAUC@1% (normalised) |");
+    let _ = writeln!(s, "|---|---|---|---|");
+    for m in &r.methods {
+        let _ = writeln!(
+            s,
+            "| {} | {} | {} | {} |",
+            m.name,
+            m.top.hit3.show(),
+            m.top.hit10.show(),
+            m.top.pauc.show()
+        );
+    }
+    let _ = writeln!(
+        s,
+        "\n## Repeats: loves sharing an author or series with earlier reads (per-reader means)\n"
+    );
+    let _ = writeln!(s, "| Loves | author or series | series |");
+    let _ = writeln!(s, "|---|---|---|");
+    let _ = writeln!(
+        s,
+        "| every love vs all reads before it | {} | {} |",
+        r.repeat[0].show(),
+        r.repeat[1].show()
+    );
+    let _ = writeln!(
+        s,
+        "| next love after n = {N_MAIN} vs the revealed | {} | {} |",
+        r.repeat[2].show(),
+        r.repeat[3].show()
+    );
+    let _ = writeln!(
+        s,
+        "\n## Stretch, n = {N_MAIN}, {} ranked readers: top {STRETCH} among far, out-of-genre books (no revealed author, series or genre) vs random picks from the same books matched in popularity rank (each from the {STRETCH_WINDOW} nearest)\n",
+        r.ranked_readers
+    );
+    let _ = writeln!(
+        s,
+        "| Method | future loves: method | random | difference | future reads: method | random | difference |"
+    );
+    let _ = writeln!(s, "|---|---|---|---|---|---|---|");
+    for m in &r.methods {
+        let t = &m.stretch;
+        let _ = writeln!(
+            s,
+            "| {} | {} | {} | {} | {} | {} | {} |",
+            m.name,
+            t.love.show(),
+            t.love_random.show(),
+            t.love_diff.show(),
+            t.read.show(),
+            t.read_random.show(),
+            t.read_diff.show()
         );
     }
     let _ = writeln!(

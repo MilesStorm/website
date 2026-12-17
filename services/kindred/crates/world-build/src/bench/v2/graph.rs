@@ -12,6 +12,9 @@ use rayon::prelude::*;
 
 use crate::trace::Duck;
 
+/// One query work: its cosine list and its RP3β list per β.
+type Built = (u64, Vec<(u64, f32)>, Vec<Vec<(u64, f32)>>);
+
 /// The RP3β exponents reported (one pass computes all of them).
 pub const BETAS: [f32; 3] = [0.3, 0.5, 0.7];
 
@@ -94,7 +97,7 @@ impl Lists {
             .copied()
             .filter(|q| graph.contains(*q))
             .collect();
-        let built: Vec<(u64, Vec<(u64, f32)>, Vec<Vec<(u64, f32)>>)> = queries
+        let built: Vec<Built> = queries
             .par_iter()
             .map_init(
                 || {
@@ -132,8 +135,7 @@ impl Lists {
                             let sims = touched
                                 .iter()
                                 .map(|&j| {
-                                    let s = walk[j as usize] / nq
-                                        * n_work[j as usize].powf(-beta);
+                                    let s = walk[j as usize] / nq * n_work[j as usize].powf(-beta);
                                     (graph.works[j as usize], s)
                                 })
                                 .collect();

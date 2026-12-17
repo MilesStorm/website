@@ -137,7 +137,15 @@ const GOODREADS_FIELDS: [(&str, &[&str]); 4] = [
     ("gr_series", &["series_id", "title"]),
     (
         "gr_interactions",
-        &["user_id", "book_id", "rating", "date_added", "date_updated"],
+        &[
+            "user_id",
+            "book_id",
+            "rating",
+            "date_added",
+            "date_updated",
+            "read_at",
+            "started_at",
+        ],
     ),
 ];
 
